@@ -7,8 +7,8 @@ linters, type-checkers or builds.
   sentinel.py [repo]     full report for the agent (Codex, any agent); exit 2 on breakage
   sentinel.py hook-post  PostToolUse hook (JSON on stdin): blocks breakages, flags the
                          rest, each finding reported once per session
-  sentinel.py hook-stop  Stop hook (JSON on stdin): sends the agent back once if
-                         contract breakages remain
+  sentinel.py hook-stop  Stop hook (JSON on stdin): sends the agent back once if contract
+                         breakages remain, or callers left untouched still rely on a changed body
   sentinel.py hook-prompt  UserPromptSubmit hook (JSON on stdin): in a git repository, puts
                          the before-you-edit method in front of the agent at every request
   sentinel.py --version
@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.0.0"
+VERSION = "1.2.0"
 
 # ponytail: fixed caps keep a hook run under its timeout; raise them for very large monorepos
 MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 20, 1_000_000, 5
@@ -391,20 +391,31 @@ def _defines(txt, path, name):
     return False
 
 
-def _refs(root, name, kind):
-    """(definitions, usages) of the name in the working tree."""
+CONFIG_EXT = {".json", ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".env"}
+
+
+def _refs(root, name, kind, rev=None):
+    """(definitions, usages) of the name in the working tree, or at `rev`.
+
+    A usage is a call, an attribute access, an import line, or the name written as text: a string that
+    is exactly the name or a path ending with it ("send", "pkg.mod:send": dispatch tables, entry points,
+    JSON or TOML config), or an unquoted config value (`handler: mod.send`).
+    """
     esc = re.escape(name)
-    use = re.compile(r"(?<![\w$])" + esc + r"\s*[(<]|\." + esc + r"(?![\w$])|\b(import|require|from|use|include)\b")
-    out = git(root, "grep", "-n", "-w", "-I", "-F", "--untracked", "-e", name) or ""
+    use = re.compile(r"(?<![\w$])" + esc + r"\s*[(<]|\." + esc + r"(?![\w$])|\b(import|require|from|use|include)\b"
+                     r"|[\"'](?:[\w./-]+[.:])?" + esc + r"[\"']")
+    conf = re.compile(r"[:=]\s*(?:[\w./-]+[.:])?" + esc + r"\s*(?:#.*)?$")
+    out = git(root, "grep", "-n", "-w", "-I", "-F", "-e", name, *([rev] if rev else ["--untracked"])) or ""
     defs, uses = [], []
     for row in out.splitlines():
-        parts = row.split(":", 2)
+        parts = row[len(rev) + 1 if rev else 0:].split(":", 2)  # at a revision, rows start with "HEAD:"
         if len(parts) < 3 or not parts[1].isdigit():
             continue
         path, ln, txt = parts
         if _defines(txt, path, name):
             defs.append(f"{path}:{ln}")
-        elif kind == "class" or use.search(txt):
+        elif kind == "class" or use.search(txt) or (
+                os.path.splitext(path)[1].lower() in CONFIG_EXT and conf.search(txt)):
             uses.append(f"{path}:{ln}")
     return defs, uses
 
@@ -428,7 +439,7 @@ def _finding(hard, path, qname, line, kind, msg):
             "text": f"{tag} {path} > {qname} (line {line}) - {msg}"}
 
 
-def _judge(path, o, n, kind, refs, changed_set):
+def _judge(path, o, n, kind, refs, changed_set, gone=()):
     def f(hard, msg):
         return _finding(hard, path, o["qname"], o["line"], kind, msg)
 
@@ -440,7 +451,13 @@ def _judge(path, o, n, kind, refs, changed_set):
         if defs:
             return f(False, f"moved or redefined ({_locs(defs)}); check imports and callers: {_locs(uses) or 'none'}")
         if uses:
-            return f(True, f"removed or renamed but still referenced {len(uses)}x: {_locs(uses)}")
+            return f(True, f"removed or renamed but still referenced {len(uses)}x: {_locs(uses)}. Still in use, so not "
+                           f"dead code: keep it or an alias, unless the request asks to remove what these usages do")
+        if gone:  # its usages went with it: a feature was removed, the final sweep asks about it once
+            found = f(False, f"removed together with {len(gone)} usage(s) it had at HEAD: {_locs(gone)}. "
+                             f"Fine if the request asks to remove what they did; otherwise restore it")
+            found["stop"] = True
+            return found
         return f(False, "removed; no reference left in the repo. Check dynamic or external usages "
                         "(public API, routes, serialization, strings, reflection)")
     if kind == "sig":
@@ -458,6 +475,13 @@ def _judge(path, o, n, kind, refs, changed_set):
         return f(False, f"signature changed {change}; no reference found. Check external usages")
     if not uses:
         return None
+    untouched = [u for u in uses if u.rsplit(":", 1)[0] not in changed_set and not TEST_RX.search(u.rsplit(":", 1)[0])]
+    if untouched:  # the final sweep asks about these once: a collateral change shows up here
+        found = f(False, f"body changed; {len(untouched)} usage(s) in files left untouched rely on it: "
+                         f"{_locs(untouched)}. Each keeps its old behavior unless the request asks to change it there "
+                         f"(it names that place, or asks to fix this function itself)")
+        found["stop"] = True
+        return found
     return f(False, f"body changed; confirm what {len(uses)} usage(s) expect: {_locs(uses)}")
 
 
@@ -511,8 +535,6 @@ def analyze(root, paths, changed_set, contracts_only=False):
                 kind = "body"
             else:
                 continue
-            if contracts_only and kind == "body":
-                continue
             name = o["name"]
             if name in GENERIC or len(name) < 3 or name.startswith("__"):
                 refs = "generic name"
@@ -521,8 +543,13 @@ def analyze(root, paths, changed_set, contracts_only=False):
             else:
                 lookups += 1
                 refs = _refs(root, name, o["kind"])
-            found = _judge(path, o, n, kind, refs, changed_set)
-            if found and (found["hard"] or not contracts_only):
+            gone = ()
+            if kind == "removed" and refs == ([], []) and lookups < MAX_LOOKUPS:
+                lookups += 1  # no usage left: did it have some before, deleted with it?
+                gone = [u for u in _refs(root, name, o["kind"], "HEAD")[1]
+                        if u.rsplit(":", 1)[0] != path and not TEST_RX.search(u.rsplit(":", 1)[0])]
+            found = _judge(path, o, n, kind, refs, changed_set, gone)
+            if found and (found["hard"] or found.get("stop") or not contracts_only):
                 out.append(found)
     return out
 
@@ -531,12 +558,14 @@ def analyze(root, paths, changed_set, contracts_only=False):
 
 GUIDE = ("What to do (skill dont-break-things): [BREAKING] = a validated contract is broken. If the request "
          "does not explicitly target it, restore it (optional parameter with the old default, alias for the old "
-         "name, adapter). If it does, update every listed reference after checking it wants the new behavior. "
-         "[CHECK] = confirm each listed usage, or isolate the new behavior.")
+         "name, adapter). If it does, update every listed reference after checking it wants the new behavior; delete a usage only "
+         "when the request asks to remove what it does. "
+         "[CHECK] = each listed usage keeps its old behavior unless the request asks to change it there "
+         "(it names that place, or asks to fix that function itself).")
 
 
 def report(items, final=False):
-    head = "dont-break-things | baseline: HEAD (validated code)" + (" | final sweep, breakages left:" if final else ":")
+    head = "dont-break-things | baseline: HEAD (validated code)" + (" | final sweep, still unresolved:" if final else ":")
     return "\n".join([head, *items, GUIDE])
 
 
@@ -664,12 +693,11 @@ def hook_stop(data):
     return {"decision": "block", "reason": report(hard, final=True)} if hard else None
 
 
-PROMPT = ("dont-break-things is watching this repository. Before you edit code that already exists "
-          "here, use the dont-break-things skill: list what depends on each symbol you will touch "
-          "(git grep), say whether the request targets its behavior or only touches it as collateral, "
-          "and take the least invasive option: a pure addition, an optional parameter whose default "
-          "keeps the old behavior, a wrapper, or a targeted change with every dependent updated. If "
-          "none fits, ask before breaking anything. Skip this for questions and for brand-new files.")
+# ponytail: kept short, it rides along with every request; the method in full lives in the skill
+PROMPT = ("dont-break-things: before changing or removing existing code, find what uses it (git grep); "
+          "purely new code needs no search. Change behavior only where the request asks for it (a place "
+          "it names, or a function it asks to fix) and keep it everywhere else: add a function or an optional "
+          "parameter rather than change a shared one. If you can't, ask first.")
 
 
 def hook_prompt(data):

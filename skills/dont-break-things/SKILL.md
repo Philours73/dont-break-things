@@ -17,7 +17,7 @@ hooks:
 
 # Don't Break Things
 
-**The last commit (`HEAD`) is the validated contract.** Every change either *targets* an existing behavior because the request asks for it, or leaves that behavior exactly as it was for every caller. There is no third category.
+**The last commit (`HEAD`) is the validated contract.** Every change either *targets* an existing behavior because the request asks for it, or leaves that behavior exactly as it was for every caller. There is no third category. A request targets a behavior where it names it, or everywhere when it asks to fix or remove the function itself: carry that out in full. This method only guards what the request does not ask to change.
 
 ## 1. Before editing: map the impact
 
@@ -47,24 +47,24 @@ formatPrice(amount, currency = "EUR")  // ✅ existing callers unchanged
 
 ## 3. While editing: the sentinel
 
-`scripts/sentinel.py` (next to this file) compares the working tree with `HEAD`: removed or renamed symbols still referenced, incompatible signatures, deleted tests, fewer assertions. It is static (regex + `git grep`) and never runs tests or builds.
+`scripts/sentinel.py` (next to this file) compares the working tree with `HEAD`: removed or renamed symbols still referenced (in code, or by name in config and strings), incompatible signatures, deleted tests, fewer assertions. It is static (regex + `git grep`) and never runs tests or builds.
 
 - **Claude Code**: runs by itself after each edit and before you finish (always with the plugin, otherwise once this skill is loaded).
 - **Codex and other agents**: after each batch of edits, run `python3 <directory of this SKILL.md>/scripts/sentinel.py` even if plugin hooks may already do it. Exit code `2` means a contract is broken.
 
 | Signal | Do this |
 |---|---|
-| `[BREAKING]` removed or renamed, still referenced | Restore it or keep an alias. If the request targets it, update every listed reference. |
+| `[BREAKING]` removed or renamed, still referenced | It is in use, so it is not dead: restore it or keep an alias. If the request renames it, update every listed reference. Delete a usage only when the request asks to remove what it does. |
 | `[BREAKING]` incompatible signature | Make the new parameters optional with the old default, or add a new function. |
 | `[BREAKING]` test deleted or assertions reduced | Restore the test. Change a test only when the request targets that behavior, and say so. |
-| `[CHECK]` body changed or signature extended | Read each listed usage and confirm it still gets what it expects. |
+| `[CHECK]` body changed or signature extended | Each listed usage keeps its old behavior unless the request asks to change it there: it names that place, or asks to fix that function itself. |
 
 The sentinel is a net, not a proof. Changes inside a body (defaults, return shape, side effects, ordering, error handling) are yours to check against the impact map.
 
 ## 4. Before handing back
 
 - Read `git diff HEAD` against the impact map: every collateral change is behavior-neutral.
-- No `[BREAKING]` left.
+- No `[BREAKING]` left, and every caller the final sweep lists is confirmed.
 - Tests covering the dependents are the strongest proof: run them when your instructions allow it.
 - Report what changed on purpose, what was preserved, and what you could not verify.
 

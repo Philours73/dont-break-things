@@ -63,7 +63,7 @@ codex plugin add dont-break-things@dont-break-things
 **That's it. There is nothing to launch.** Once the plugin is installed, it watches every edit your agent makes, in every session and every git repository, without being invoked. Codex asks you once to trust the plugin's hooks; until then the agent runs the sentinel itself.
 
 - **What gets watched**: every file edit the agent makes, plus shell commands that change files. Claude Code edits go through Edit, Write, MultiEdit, NotebookEdit and Bash; Codex edits go through `apply_patch` and Bash. Edits you make yourself in your editor are not watched: run the sentinel by hand for those (see [Usage](#usage)).
-- **At every request**: in a git repository, the agent is told to map the impact of its change and take the least invasive option before it edits existing code. This adds about 120 tokens to each request.
+- **At every request**: in a git repository, the agent is told to map the impact of its change and take the least invasive option before it edits existing code. This adds about 60 tokens to each request.
 - **At every edit**: the sentinel checks the change, and the final sweep runs before the agent hands back.
 - **On demand**: `/dont-break-things` or `$dont-break-things` loads the full method explicitly.
 
@@ -111,7 +111,7 @@ flowchart LR
     D -- "[BREAKING]" --> E[Agent repairs<br/>the contract]
     E --> D
     D -- "clean or [CHECK]" --> F{Final sweep}
-    F -- breakage left --> E
+    F -- "left unresolved" --> E
     F -- all clear --> G([Done])
 ```
 
@@ -123,9 +123,9 @@ flowchart LR
    - a targeted change with every dependent updated;
    - asking you, when nothing non-breaking fits.
 3. **While editing: the sentinel.** After each edit, `[BREAKING]` findings block the agent with the exact locations to fix. `[CHECK]` findings are passed to it as context.
-4. **Before stopping: the final sweep.** If a contract is still broken, the agent is sent back once. The sweep never loops.
+4. **Before stopping: the final sweep.** If a contract is still broken, a changed function still has callers in files the agent never touched, or a function was removed together with its usages, the agent is sent back once. The sweep never loops.
 
-The rule behind it: **the last commit (`HEAD`) is the validated contract.** A change either targets an existing behavior because you asked for it, or leaves that behavior exactly as it was for every caller.
+The rule behind it: **the last commit (`HEAD`) is the validated contract.** A change either targets an existing behavior because you asked for it, or leaves that behavior exactly as it was for every caller. Fixes and removals you ask for go through: the plugin only stops the side effects you did not ask for.
 
 ## What it catches
 
@@ -135,8 +135,9 @@ The rule behind it: **the last commit (`HEAD`) is the validated contract.** A ch
 | Signature changed incompatibly, with callers in files the agent has not touched | `[BREAKING]` |
 | Test file or test function deleted, or fewer assertions | `[BREAKING]` |
 | Signature extended compatibly (new optional parameters) | `[CHECK]`: confirm the defaults keep the old behavior |
-| Body changed in a function that has usages | `[CHECK]` with the list of usages |
+| Body changed in a function that has usages | `[CHECK]` with the list of usages, asked again in the final sweep for callers in files the agent has not touched |
 | Symbol renamed but the old name kept as an alias or re-export | `[CHECK]` |
+| Symbol removed together with the usages it had at `HEAD` | `[CHECK]`, asked again in the final sweep: a feature went with it |
 | Symbol moved to another file, or removed with no reference left | `[CHECK]`: think of dynamic and external usages |
 
 Supported languages: Python, JavaScript, TypeScript, Go, Rust, Java, C#, Kotlin, Swift, PHP and Ruby.
@@ -159,7 +160,7 @@ It prints a report and exits with code `2` if a contract is broken, `0` otherwis
 - **Baseline.** The baseline is `git HEAD`. Only files changed since `HEAD` are analyzed. Within a session, changes that were already there before the agent's first edit are treated as yours and are not blamed on the agent.
 - **Analysis.**
   - Symbols are extracted with per-language patterns that skip strings and comments.
-  - References are found with `git grep`, over tracked and untracked files.
+  - References are found with `git grep`, over tracked and untracked files. A reference is a call, an import, or the name written as text: a string equal to the name or ending a path (`"send"`, `"pkg.mod:send"`), or a config value (`handler: mod.send`).
   - In test files, deleted tests and a lower assertion count are breakages.
 - **Repeats.** Each finding is reported once per session. If the agent fixes it and breaks it again, it is reported again.
 - **Final sweep.** The Stop hook sends the agent back at most once per state of the code, and it respects `stop_hook_active`.
@@ -171,7 +172,7 @@ It prints a report and exits with code `2` if a contract is broken, `0` otherwis
 The sentinel is a safety net, not a proof.
 
 - **Static only.** It uses regular expressions and `git grep`: no AST, no types, no execution. A change in what a function *does* is reported as `[CHECK]` with its usages, never proven safe or unsafe.
-- **Invisible usages.** It cannot see dynamic usages: reflection, string-based dispatch, routes, serialization, or external consumers of a public API. The report says so when a symbol disappears.
+- **Invisible usages.** It sees a name written in config or in a string (dispatch tables, entry points), but not a name built at run time (`"send_" + kind`), nor external consumers of a public API. The report says so when a symbol disappears.
 - **Common names.** For names such as `render`, `get` or `init`, it skips the reference search instead of flooding you with false matches.
 - **New files.** A new file has no contract until it is committed.
 - **Requirements.** It needs `git` and Python 3.8+ available as `python3`. Windows is untested.
@@ -186,7 +187,7 @@ The sentinel is a safety net, not a proof.
 
 ## Validation
 
-- **Unit tests.** 63 tests, using the standard library only:
+- **Unit tests.** 71 tests, using the standard library only:
 
   ```bash
   python3 -m unittest discover -s tests -v
@@ -227,11 +228,26 @@ assets/                                      README banner and demo (SVG)
 
 ## Contributing
 
-Issues and pull requests are welcome. Please keep the sentinel a single file that uses the standard library only, and add a test for any behavior you change:
+We don't generally accept contributions. Issues are welcome: a missed regression, a false alarm or a crash, ideally with a small repository that reproduces it. Any change must keep working with every agent we support, Claude Code and Codex alike.
 
-```bash
-python3 -m unittest discover -s tests -v
-```
+Pull requests written by an agent to fix an issue someone else filed are not accepted unless a maintainer asked for one. If you hit the same problem, add your report to the existing issue instead.
+
+When a maintainer has asked for a pull request:
+
+1. Fork the repository.
+2. Create a branch for your work.
+3. Keep the sentinel a single file that uses the standard library only, and add a test for any behavior you change:
+
+   ```bash
+   python3 -m unittest discover -s tests -v
+   ```
+
+4. Open the pull request with a summary written by a human, in their own words: what changes, and why.
+
+## Credits
+
+- **[Philours73](https://github.com/Philours73)**: author and maintainer.
+- **Claude** (Anthropic), through Claude Code: co-developed the sentinel, the hooks, the test suite and the benchmark.
 
 ## License
 

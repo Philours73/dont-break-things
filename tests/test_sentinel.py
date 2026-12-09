@@ -393,6 +393,15 @@ class TestAnalyze(Base):
         self.r.replace("shop.py", "def unused_helper(value):\n    return value\n", "")
         self.assertIn("no reference left", self.one(False))
 
+    def test_removed_with_its_usages_is_asked_in_the_final_sweep(self):
+        self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")
+        self.r.write({"app.py": 'from shop import price\n\nprint(price(1, "EUR"))\n'})
+        found = self.r.analyze(contracts_only=True)
+        self.assertEqual(len(found), 1, self.texts(found))
+        self.assertFalse(found[0]["hard"])
+        self.assertTrue(found[0].get("stop"))
+        self.assertIn("removed together with 2 usage(s) it had at HEAD: app.py:1, app.py:3", found[0]["text"])
+
     def test_moved_symbol_is_a_check(self):
         self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")
         self.r.write({"pricing.py": "def discount(amount):\n    return amount * 0.9\n"})
@@ -424,6 +433,46 @@ class TestAnalyze(Base):
     def test_body_change_without_usages_is_silent(self):
         self.r.replace("shop.py", "    return value\n", "    return [value]\n")
         self.assertEqual(self.r.analyze(), [])
+
+    def test_body_change_names_callers_left_untouched(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        found = self.r.analyze()
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].get("stop"))
+        self.assertIn("files left untouched rely on it: app.py:", found[0]["text"])
+
+    def test_body_change_with_callers_updated_or_only_in_tests_is_not_swept(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        self.r.replace("shop.py", 'return f"{amount} {currency}"', 'return f"{amount}{currency}"')
+        self.r.replace("app.py", "discount(10)", "discount(10) / 0.8 * 0.9")
+        found = self.r.analyze()
+        self.assertEqual(len(found), 2, self.texts(found))
+        self.assertFalse(any(f.get("stop") for f in found), self.texts(found))
+        self.assertEqual(self.r.analyze(contracts_only=True), [])
+
+    def test_name_written_in_config_is_a_usage(self):
+        self.r.write({"jobs.json": '[{"action": "discount", "args": [10]}]\n',
+                      "pyproject.toml": '[project.scripts]\nhelper = "shop:unused_helper"\n',
+                      "deploy.yml": "handler: shop.render_page\nretries: 3\n",
+                      "shop.py": SHOP + "\n\ndef render_page(page):\n    return page\n"})
+        self.r.commit()
+        self.r.replace("shop.py", "def discount(amount):", "def discount(amount, rate):")
+        self.r.replace("app.py", "discount(10)", "discount(10, 0.9)")
+        self.r.replace("shop.py", "def unused_helper(value):\n    return value\n", "")
+        self.r.replace("shop.py", "\n\ndef render_page(page):\n    return page\n", "")
+        found = {f["text"].split(" > ")[1].split(" ")[0]: f for f in self.r.analyze()}
+        self.assertTrue(found["discount"]["hard"], found["discount"]["text"])
+        self.assertIn("jobs.json:1", found["discount"]["text"])
+        self.assertIn("pyproject.toml:2", found["unused_helper"]["text"])
+        self.assertIn("deploy.yml:1", found["render_page"]["text"])
+        self.assertTrue(found["unused_helper"]["hard"] and found["render_page"]["hard"])
+
+    def test_prose_mentioning_a_name_is_not_a_usage(self):
+        self.r.write({"notes.json": '{"tip": "unused_helper keeps values as they are"}\n',
+                      "README.md": "Call unused_helper: it returns its input.\n"})
+        self.r.commit()
+        self.r.replace("shop.py", "def unused_helper(value):\n    return value\n", "")
+        self.assertIn("no reference left", self.one(False))
 
     def test_generic_names_skip_reference_search(self):
         self.r.replace("shop.py", "def render(view):", "def render(view, ctx):")
@@ -457,13 +506,15 @@ class TestAnalyze(Base):
         self.r.run("add", "fresh.py")
         self.assertEqual(self.r.analyze(), [])
 
-    def test_contracts_only_keeps_breakages_and_tests(self):
-        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")  # check only
+    def test_contracts_only_keeps_breakages_tests_and_untouched_callers(self):
+        self.r.replace("shop.py", "    return value\n", "    return [value]\n")  # no usage: left out
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")  # caller app.py left untouched: kept
         self.r.replace("shop.py", "def price(amount, currency):", "def price(amount):")  # breaking
         self.r.delete("tests/test_shop.py")  # breaking
         found = self.r.analyze(contracts_only=True)
-        self.assertTrue(found and all(f["hard"] for f in found))
-        self.assertEqual(len(found), 2)
+        self.assertEqual(len(found), 3, self.texts(found))
+        self.assertEqual(sum(f["hard"] for f in found), 2)
+        self.assertTrue(any(f.get("stop") and "discount" in f["text"] for f in found))
 
     def test_repository_without_commits(self):
         bare = os.path.join(self.tmp, "nocommit")
@@ -588,6 +639,34 @@ class TestHooks(Base):
     def test_stop_without_edits_in_session_is_silent(self):
         self.break_price()
         self.assertIsNone(sentinel.hook_stop(self.stop("never-edited")))
+
+    def test_stop_asks_once_about_callers_left_untouched(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        out = sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        self.assertNotIn("decision", out, "while editing it is only context")
+        out = sentinel.hook_stop(self.stop("s1"))
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("files left untouched rely on it: app.py:", out["reason"])
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
+    def test_stop_is_silent_once_callers_are_updated(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        self.r.replace("app.py", "discount(10)", "discount(10) / 0.8 * 0.9")
+        sentinel.hook_post(self.claude_edit("s1", "app.py"))
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
+    def test_stop_asks_once_about_usages_deleted_with_a_symbol(self):
+        self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")
+        out = sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        self.assertEqual(out["decision"], "block", "still used by app.py: blocked while editing")
+        self.r.write({"app.py": 'from shop import price\n\nprint(price(1, "EUR"))\n'})
+        out = sentinel.hook_post(self.claude_edit("s1", "app.py"))
+        self.assertFalse(out and "decision" in out, "removing a feature is never blocked while editing")
+        out = sentinel.hook_stop(self.stop("s1"))
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("removed together with", out["reason"])
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
 
     def test_stop_reports_weakened_tests(self):
         self.r.delete("tests/test_shop.py")
@@ -740,7 +819,7 @@ class TestCli(Base):
             if in_repo:
                 out = json.loads(res.stdout)["hookSpecificOutput"]
                 self.assertEqual(out["hookEventName"], "UserPromptSubmit")
-                self.assertIn("use the dont-break-things skill", out["additionalContext"])
+                self.assertIn("find what uses it", out["additionalContext"])
             else:
                 self.assertEqual(res.stdout, "")
 
