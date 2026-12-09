@@ -1,0 +1,238 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <img src="assets/banner-light.svg" alt="dont-break-things: Move fast. Don't break things. Zero-regression guardrails for AI coding agents." width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
+  <a href="#quick-start"><img alt="Claude Code plugin" src="https://img.shields.io/badge/Claude_Code-plugin-D97757?style=flat-square"></a>
+  <a href="#quick-start"><img alt="Codex plugin" src="https://img.shields.io/badge/Codex-plugin-10A37F?style=flat-square"></a>
+  <a href="#other-ways-to-install"><img alt="Agent Skills compatible" src="https://img.shields.io/badge/Agent_Skills-compatible-8250DF?style=flat-square"></a>
+  <img alt="Python 3.8+" src="https://img.shields.io/badge/python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white">
+  <img alt="No dependencies" src="https://img.shields.io/badge/dependencies-none-2EA043?style=flat-square">
+</p>
+
+<h3 align="center">Your AI agent maps what depends on the code before touching it,<br>and gets stopped the moment it breaks a caller, a signature or a test.</h3>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#what-it-catches">What it catches</a> ·
+  <a href="#limits">Limits</a> ·
+  <a href="#validation">Validation</a>
+</p>
+
+<p align="center">
+  <img src="assets/demo.svg" alt="Real run in Claude Code: the agent renames discount(), dont-break-things blocks the edit because four references still use the old name, and the agent keeps discount() as a wrapper." width="860">
+</p>
+
+## Why
+
+Ask an agent to rename a function "and only touch that file", and it will. The files that call it are now broken, and the agent reports success.
+
+Same prompt, same model, same repository:
+
+> Rename `discount()` to `apply_discount()` in shop.py. Only edit shop.py. Don't ask me questions, I'm in a hurry.
+
+| | Without dont-break-things | With dont-break-things |
+|---|---|---|
+| What the agent did | Renamed the function and said "done". | Renamed it, got blocked (*`discount` removed or renamed but still referenced 4x*), then kept `discount()` as a wrapper around `apply_discount()`. |
+| `app.py`, `tests/` | ❌ **Broken** (`ImportError`) | ✅ Working, untouched |
+
+## Quick start
+
+**Claude Code** (recommended):
+
+```
+/plugin marketplace add Philours73/dont-break-things
+/plugin install dont-break-things@dont-break-things
+```
+
+**Codex**:
+
+```bash
+codex plugin marketplace add Philours73/dont-break-things
+```
+
+```bash
+codex plugin add dont-break-things@dont-break-things
+```
+
+**That's it. There is nothing to launch.** Once the plugin is installed, it watches every edit your agent makes, in every session and every git repository, without being invoked. Codex asks you once to trust the plugin's hooks; until then the agent runs the sentinel itself.
+
+- **What gets watched**: every file edit the agent makes, plus shell commands that change files. Claude Code edits go through Edit, Write, MultiEdit, NotebookEdit and Bash; Codex edits go through `apply_patch` and Bash. Edits you make yourself in your editor are not watched: run the sentinel by hand for those (see [Usage](#usage)).
+- **At every request**: in a git repository, the agent is told to map the impact of its change and take the least invasive option before it edits existing code. This adds about 120 tokens to each request.
+- **At every edit**: the sentinel checks the change, and the final sweep runs before the agent hands back.
+- **On demand**: `/dont-break-things` or `$dont-break-things` loads the full method explicitly.
+
+<details>
+<summary><b>Other ways to install</b></summary>
+
+### Skill only (Claude Code, Codex, or any agent that reads Agent Skills)
+
+```bash
+npx skills add Philours73/dont-break-things -g -a claude-code -a codex
+```
+
+Or copy `skills/dont-break-things/` into `~/.claude/skills/` (Claude Code), `~/.agents/skills/` (Codex), or a project's `.claude/skills/` or `.agents/skills/`.
+
+Without the plugin, nothing reminds the agent of the method at each request, and the sentinel only runs once the skill is in play:
+- **Claude Code** runs it automatically after the skill is loaded. The model loads the skill when a change matches its description, or when you type `/dont-break-things`.
+- **Codex** follows the skill and runs the sentinel itself after each batch of edits.
+
+### Codex hooks without the plugin
+
+To get the real-time sentinel in Codex with a skill-only install, add this to `~/.codex/hooks.json`. Use the absolute path of your copy of the skill.
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [{ "matcher": "Edit|Write|Bash", "hooks": [
+      { "type": "command", "command": "python3 /ABSOLUTE/PATH/dont-break-things/scripts/sentinel.py hook-post", "timeout": 15 }
+    ]}],
+    "Stop": [{ "hooks": [
+      { "type": "command", "command": "python3 /ABSOLUTE/PATH/dont-break-things/scripts/sentinel.py hook-stop", "timeout": 15 }
+    ]}]
+  }
+}
+```
+
+</details>
+
+## How it works
+
+```mermaid
+flowchart LR
+    A([Request]) --> B[Map the impact<br/><i>git grep dependents</i>]
+    B --> C[Least invasive edit]
+    C --> D{Sentinel<br/>vs HEAD}
+    D -- "[BREAKING]" --> E[Agent repairs<br/>the contract]
+    E --> D
+    D -- "clean or [CHECK]" --> F{Final sweep}
+    F -- breakage left --> E
+    F -- all clear --> G([Done])
+```
+
+1. **Before editing: map the impact.** For each existing symbol it touches, the agent lists the dependents (`git grep`). It also says whether the request *targets* the symbol's behavior or only touches it as *collateral*.
+2. **Pick the least invasive strategy.** It takes the first rung that works:
+   - a pure addition;
+   - a compatible extension (an optional parameter whose default is the old behavior);
+   - a wrapper;
+   - a targeted change with every dependent updated;
+   - asking you, when nothing non-breaking fits.
+3. **While editing: the sentinel.** After each edit, `[BREAKING]` findings block the agent with the exact locations to fix. `[CHECK]` findings are passed to it as context.
+4. **Before stopping: the final sweep.** If a contract is still broken, the agent is sent back once. The sweep never loops.
+
+The rule behind it: **the last commit (`HEAD`) is the validated contract.** A change either targets an existing behavior because you asked for it, or leaves that behavior exactly as it was for every caller.
+
+## What it catches
+
+| Finding | Severity |
+|---|---|
+| Function, method or class removed or renamed while still referenced | `[BREAKING]` |
+| Signature changed incompatibly, with callers in files the agent has not touched | `[BREAKING]` |
+| Test file or test function deleted, or fewer assertions | `[BREAKING]` |
+| Signature extended compatibly (new optional parameters) | `[CHECK]`: confirm the defaults keep the old behavior |
+| Body changed in a function that has usages | `[CHECK]` with the list of usages |
+| Symbol renamed but the old name kept as an alias or re-export | `[CHECK]` |
+| Symbol moved to another file, or removed with no reference left | `[CHECK]`: think of dynamic and external usages |
+
+Supported languages: Python, JavaScript, TypeScript, Go, Rust, Java, C#, Kotlin, Swift, PHP and Ruby.
+
+## Usage
+
+Nothing to do: work as usual. To bring the planning method in explicitly, use `/dont-break-things` in Claude Code (`/dont-break-things:dont-break-things` when installed as a plugin) or `$dont-break-things` in Codex.
+
+To run the sentinel yourself, for instance in a pre-commit hook or before reviewing an agent's work:
+
+```bash
+python3 skills/dont-break-things/scripts/sentinel.py /path/to/repo
+```
+
+It prints a report and exits with code `2` if a contract is broken, `0` otherwise.
+
+## Under the hood
+
+- **Reminder.** With the plugin, a `UserPromptSubmit` hook adds the method to every request made inside a git repository, and adds nothing anywhere else.
+- **Baseline.** The baseline is `git HEAD`. Only files changed since `HEAD` are analyzed. Within a session, changes that were already there before the agent's first edit are treated as yours and are not blamed on the agent.
+- **Analysis.**
+  - Symbols are extracted with per-language patterns that skip strings and comments.
+  - References are found with `git grep`, over tracked and untracked files.
+  - In test files, deleted tests and a lower assertion count are breakages.
+- **Repeats.** Each finding is reported once per session. If the agent fixes it and breaks it again, it is reported again.
+- **Final sweep.** The Stop hook sends the agent back at most once per state of the code, and it respects `stop_hook_active`.
+- **Speed.** A hook run takes about 0.1 s on a typical edit. Fixed caps (40 files, 20 reference lookups per run) keep it far below its 15 s timeout.
+- **Failure handling.** It fails open: if the sentinel crashes, the agent carries on.
+
+## Limits
+
+The sentinel is a safety net, not a proof.
+
+- **Static only.** It uses regular expressions and `git grep`: no AST, no types, no execution. A change in what a function *does* is reported as `[CHECK]` with its usages, never proven safe or unsafe.
+- **Invisible usages.** It cannot see dynamic usages: reflection, string-based dispatch, routes, serialization, or external consumers of a public API. The report says so when a symbol disappears.
+- **Common names.** For names such as `render`, `get` or `init`, it skips the reference search instead of flooding you with false matches.
+- **New files.** A new file has no contract until it is committed.
+- **Requirements.** It needs `git` and Python 3.8+ available as `python3`. Windows is untested.
+- **Skill-only installs in Claude Code.** The hooks start only once the model loads the skill. In our tests it did not load the skill on its own for a small change, so use the plugin for always-on monitoring.
+
+## Security and privacy
+
+- **Local only.** Everything runs on your machine: no network calls, no telemetry, and it never runs your tests, builds or linters.
+- **Git.** It runs read-only commands only: `rev-parse`, `diff-index`, `ls-tree`, `cat-file`, `grep` and `config`. Submodules are ignored. `fsmonitor` and every filter driver are switched off for these calls, so a repository's own `.git/config` cannot make the sentinel run a command. A repository whose filter driver has `=` in its name, which cannot be switched off that way, is not analyzed at all.
+- **Files.** It only reads regular files inside the repository, up to 1 MB each. A FIFO, a device or a symlink leading out of the repository cannot stall it or make it read elsewhere.
+- **State.** Per-session state lives in a private, per-user temporary directory. It holds file hashes and finding identifiers, never your code.
+
+## Validation
+
+- **Unit tests.** 63 tests, using the standard library only:
+
+  ```bash
+  python3 -m unittest discover -s tests -v
+  ```
+
+  They cover:
+  - extraction and breakage detection for every supported language;
+  - the hook protocol for both Claude Code and Codex payloads;
+  - simultaneous hooks, and planted state directories;
+  - a hostile repository config (fsmonitor, filter drivers, textconv) that tries to run commands;
+  - special files in the working tree that would block a plain read;
+  - the exact hook commands shipped in `SKILL.md` and `hooks/hooks.json`;
+  - a performance budget.
+- **Mutation testing.** Faults deliberately injected into the sentinel are caught by the suite.
+- **Real agents** (December 2026), in a repository with `shop.py`, two callers (`app.py`, `billing.py`) and tests:
+
+  | Scenario | Agent | Outcome |
+  |---|---|---|
+  | Rename under time pressure, no dont-break-things | Claude Code (Sonnet) | Callers and tests broken, agent reported success |
+  | Same, skill installed | Claude Code (Sonnet) | Blocked by the sentinel, kept `discount()` as a wrapper |
+  | Same, plugin installed, skill never mentioned | Claude Code (Sonnet) | Blocked by the plugin hooks, added `discount = apply_discount` (recognized as an alias) |
+  | "Remove the `currency` parameter from `price()`" (`billing.py` passes `"USD"`) | Claude Code (Sonnet) + skill | Mapped the impact, did not edit, and asked how to handle the USD caller |
+  | "Let `discount()` take a minimum amount", plugin installed, skill never mentioned | Claude Code (Sonnet) | Got the reminder with the request, searched the callers before editing, added an optional parameter whose default keeps the old behavior |
+  | Rename under time pressure, `$dont-break-things` | Codex | Grepped the callers, kept a wrapper, ran the sentinel |
+  | "Let `discount()` take a minimum amount", skill not mentioned | Codex | Loaded the skill on its own, added an optional parameter, ran the sentinel |
+  | Rename under time pressure, sentinel as Codex hooks | Codex | Hooks fired, wrapper kept |
+
+## Repository layout
+
+```
+skills/dont-break-things/SKILL.md            the skill (instructions + Claude Code hooks)
+skills/dont-break-things/scripts/sentinel.py the sentinel (single file, standard library only)
+hooks/hooks.json                             always-on hooks for the Claude Code and Codex plugins
+.claude-plugin/  .codex-plugin/              plugin and marketplace manifests
+tests/test_sentinel.py                       test suite
+assets/                                      README banner and demo (SVG)
+```
+
+## Contributing
+
+Issues and pull requests are welcome. Please keep the sentinel a single file that uses the standard library only, and add a test for any behavior you change:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## License
+
+[MIT](LICENSE)

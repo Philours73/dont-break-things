@@ -1,0 +1,13 @@
+{
+  "name": "dont-break-things",
+  "owner": {
+    "name": "Philours73"
+  },
+  "plugins": [
+    {
+      "name": "dont-break-things",
+      "source": "./"
+    }
+  ],
+  "description": "Zero-regression guardrails for Claude Code and Codex."
+}

@@ -1,0 +1,20 @@
+{
+  "name": "dont-break-things",
+  "version": "1.0.0",
+  "description": "Zero-regression guardrails for coding agents: plan changes around what already works, and catch broken contracts while the agent edits.",
+  "license": "MIT",
+  "keywords": [
+    "regression",
+    "breaking-change",
+    "refactoring",
+    "code-quality",
+    "guardrails",
+    "codex"
+  ],
+  "author": {
+    "name": "Philours73",
+    "url": "https://github.com/Philours73"
+  },
+  "homepage": "https://github.com/Philours73/dont-break-things",
+  "repository": "https://github.com/Philours73/dont-break-things"
+}

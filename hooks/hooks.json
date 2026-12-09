@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/scripts/sentinel.py\"; [ -f \"$f\" ] || f=\"${CLAUDE_PLUGIN_ROOT}/skills/dont-break-things/scripts/sentinel.py\"; [ -f \"$f\" ] && python3 \"$f\" hook-post; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/scripts/sentinel.py\"; [ -f \"$f\" ] || f=\"${CLAUDE_PLUGIN_ROOT}/skills/dont-break-things/scripts/sentinel.py\"; [ -f \"$f\" ] && python3 \"$f\" hook-stop; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${CLAUDE_PLUGIN_ROOT}/scripts/sentinel.py\"; [ -f \"$f\" ] || f=\"${CLAUDE_PLUGIN_ROOT}/skills/dont-break-things/scripts/sentinel.py\"; [ -f \"$f\" ] && python3 \"$f\" hook-prompt; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
