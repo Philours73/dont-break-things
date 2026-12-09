@@ -419,6 +419,8 @@ class TestAnalyze(Base):
         self.assertEqual(len(found), 1)
         self.assertFalse(found[0]["hard"])
         self.assertIn("files already modified", found[0]["text"])
+        self.assertIn("name built at run time", found[0]["text"])
+        self.assertTrue(found[0].get("stop"), "the final sweep asks once about dynamic callers")
 
     def test_compatible_extension_is_a_check(self):
         self.r.replace("shop.py", "def price(amount, currency):", 'def price(amount, currency, sep=" "):')
@@ -667,6 +669,67 @@ class TestHooks(Base):
         self.assertEqual(out["decision"], "block")
         self.assertIn("removed together with", out["reason"])
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
+    def read(self, sid, rel):
+        return {"session_id": sid, "cwd": self.r.root, "tool_name": "Read",
+                "tool_input": {"file_path": self.r.path(rel)}, "tool_response": {}}
+
+    def shell(self, sid, command):
+        return {"session_id": sid, "cwd": self.r.root, "tool_name": "Bash",
+                "tool_input": {"command": command}, "tool_response": {}}
+
+    def ask(self, sid, prompt):
+        return sentinel.hook_prompt({"session_id": sid, "cwd": self.r.root, "prompt": prompt})
+
+    def test_stop_skips_callers_the_agent_read(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        self.assertIsNone(sentinel.hook_post(self.read("s1", "app.py")), "a read reports nothing")
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
+    def test_stop_skips_callers_a_shell_command_opened(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        sentinel.hook_post(self.shell("s1", "sed -n 1,20p app.py"))
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
+    def test_stop_still_asks_when_callers_were_only_grepped(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        sentinel.hook_post(self.shell("s1", "git grep -n discount"))
+        self.assertEqual(sentinel.hook_stop(self.stop("s1"))["decision"], "block")
+
+    def test_stop_still_blocks_breakages_in_files_read(self):
+        self.break_price()
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        sentinel.hook_post(self.read("s1", "app.py"))
+        self.assertEqual(sentinel.hook_stop(self.stop("s1"))["decision"], "block")
+
+    def test_function_named_by_the_request_is_changed_not_kept(self):
+        self.ask("s1", "Make discount() round to the cent")
+        self.r.replace("shop.py", "def discount(amount):", "def discount(amount, rounded=False):")
+        ctx = sentinel.hook_post(self.claude_edit("s1", "shop.py"))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("the request names it", ctx)
+        self.assertNotIn("make sure the defaults reproduce", ctx)
+
+    def test_function_the_request_does_not_name_keeps_its_default(self):
+        self.ask("s1", "Show prices with a currency sign")
+        self.r.replace("shop.py", "def discount(amount):", "def discount(amount, rounded=False):")
+        ctx = sentinel.hook_post(self.claude_edit("s1", "shop.py"))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("make sure the defaults reproduce", ctx)
+
+    def test_request_names_need_an_identifier_shape(self):
+        for name, asked, named in (("normalize_email", "fix normalize_email", True), ("getRecent", "make getRecent lazy", True),
+                                   ("price", "let `price` take", True), ("price", "let price() take", True),
+                                   ("price", "the price is wrong", False), ("price", "obj.price()", False)):
+            with self.subTest(asked=asked):
+                self.assertEqual(sentinel._named(name, asked), named)
+
+    def test_prompt_hook_keeps_the_last_three_requests(self):
+        for i in range(5):
+            self.ask("s1", f"request {i}")
+        self.assertEqual(sentinel._state(sentinel._path(self.r.root, "s1"))["asked"],
+                         ["request 2", "request 3", "request 4"])
 
     def test_stop_reports_weakened_tests(self):
         self.r.delete("tests/test_shop.py")

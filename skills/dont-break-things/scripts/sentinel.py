@@ -6,11 +6,13 @@ linters, type-checkers or builds.
 
   sentinel.py [repo]     full report for the agent (Codex, any agent); exit 2 on breakage
   sentinel.py hook-post  PostToolUse hook (JSON on stdin): blocks breakages, flags the
-                         rest, each finding reported once per session
+                         rest, each finding reported once per session; notes the files read
   sentinel.py hook-stop  Stop hook (JSON on stdin): sends the agent back once if contract
-                         breakages remain, or callers left untouched still rely on a changed body
+                         breakages remain, callers it never opened still rely on a changed body,
+                         or a signature changed incompatibly (dynamic callers are not searched)
   sentinel.py hook-prompt  UserPromptSubmit hook (JSON on stdin): in a git repository, puts
-                         the before-you-edit method in front of the agent at every request
+                         the before-you-edit method in front of the agent at every request and
+                         remembers the request, to tell the functions it names from collateral ones
   sentinel.py --version
 """
 import contextlib
@@ -23,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.2.0"
+VERSION = "1.3.1"
 
 # ponytail: fixed caps keep a hook run under its timeout; raise them for very large monorepos
 MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 20, 1_000_000, 5
@@ -439,7 +441,16 @@ def _finding(hard, path, qname, line, kind, msg):
             "text": f"{tag} {path} > {qname} (line {line}) - {msg}"}
 
 
-def _judge(path, o, n, kind, refs, changed_set, gone=()):
+def _named(name, asked):
+    """True if the request names this symbol: `name`, name(), or a snake_case/camelCase identifier."""
+    # ponytail: plain words (price, total) count only as `price` or price(), so prose does not match
+    n = re.escape(name)
+    hits = list(re.finditer(rf"(?<![\w.`]){n}\b(\s*\()?|`{n}\b", asked or ""))
+    return bool(hits) and ("_" in name.strip("_") or re.search(r"[a-z][A-Z]", name) is not None
+                           or any(h.group(0).startswith("`") or h.group(1) for h in hits))
+
+
+def _judge(path, o, n, kind, refs, changed_set, gone=(), asked=""):
     def f(hard, msg):
         return _finding(hard, path, o["qname"], o["line"], kind, msg)
 
@@ -463,24 +474,41 @@ def _judge(path, o, n, kind, refs, changed_set, gone=()):
     if kind == "sig":
         change = f"({o['sig']}) -> ({n['sig']})"
         if _compatible(o["sig"], n["sig"]):
+            if _named(o["name"], asked):
+                return f(False, f"signature extended compatibly {change}; the request names it, so it must "
+                                f"behave as asked when called as before (an opt-in parameter that keeps the old "
+                                f"default does not do it). Give the old behavior back only to usages that need it: "
+                                f"{_locs(uses) or 'no caller found'}")
             return f(False, f"signature extended compatibly {change}; make sure the defaults reproduce the "
                             f"old behavior for: {_locs(uses) or 'no caller found'}")
         untouched = [u for u in uses if u.rsplit(":", 1)[0] not in changed_set]
         if untouched:
             return f(True, f"incompatible signature {change}; {len(untouched)} reference(s) in unmodified "
                            f"files: {_locs(untouched)}")
+        # the final sweep asks once: a call through a name built at run time is invisible to git grep
+        dynamic = "calls through a name built at run time (getattr, a registry, a job or config file) are not searched"
         if uses:
-            return f(False, f"signature changed {change}; references are in files already modified, "
-                            f"check each: {_locs(uses)}")
-        return f(False, f"signature changed {change}; no reference found. Check external usages")
+            found = f(False, f"signature changed {change}; references are in files already modified, "
+                             f"check each: {_locs(uses)}. {dynamic.capitalize()}: look for them too")
+        else:
+            found = f(False, f"signature changed {change}; no reference found. Check external usages; {dynamic}")
+        found["stop"] = True
+        return found
     if not uses:
         return None
     untouched = [u for u in uses if u.rsplit(":", 1)[0] not in changed_set and not TEST_RX.search(u.rsplit(":", 1)[0])]
-    if untouched:  # the final sweep asks about these once: a collateral change shows up here
-        found = f(False, f"body changed; {len(untouched)} usage(s) in files left untouched rely on it: "
-                         f"{_locs(untouched)}. Each keeps its old behavior unless the request asks to change it there "
-                         f"(it names that place, or asks to fix this function itself)")
+    if untouched:  # the final sweep asks about these once, unless the agent opened them: a collateral change
+        if _named(o["name"], asked):
+            msg = (f"body changed as the request asks; {len(untouched)} usage(s) in files left untouched rely on it: "
+                   f"{_locs(untouched)}. Check each still works with the new behavior; give the old one back only "
+                   f"where it is needed")
+        else:
+            msg = (f"body changed; {len(untouched)} usage(s) in files left untouched rely on it: {_locs(untouched)}. "
+                   f"Each keeps its old behavior unless the request asks to change it there (it names that place, "
+                   f"or asks to fix this function itself)")
+        found = f(False, msg)
         found["stop"] = True
+        found["files"] = sorted({u.rsplit(":", 1)[0] for u in untouched})
         return found
     return f(False, f"body changed; confirm what {len(uses)} usage(s) expect: {_locs(uses)}")
 
@@ -500,7 +528,7 @@ def _tests(path, old, new, so, sn):
     return out
 
 
-def analyze(root, paths, changed_set, contracts_only=False):
+def analyze(root, paths, changed_set, contracts_only=False, asked=""):
     out, lookups = [], 0
     for path in paths[:MAX_FILES]:
         if os.path.splitext(path)[1].lower() not in LANGS:
@@ -548,7 +576,7 @@ def analyze(root, paths, changed_set, contracts_only=False):
                 lookups += 1  # no usage left: did it have some before, deleted with it?
                 gone = [u for u in _refs(root, name, o["kind"], "HEAD")[1]
                         if u.rsplit(":", 1)[0] != path and not TEST_RX.search(u.rsplit(":", 1)[0])]
-            found = _judge(path, o, n, kind, refs, changed_set, gone)
+            found = _judge(path, o, n, kind, refs, changed_set, gone, asked)
             if found and (found["hard"] or found.get("stop") or not contracts_only):
                 out.append(found)
     return out
@@ -556,7 +584,7 @@ def analyze(root, paths, changed_set, contracts_only=False):
 
 # --- outputs -----------------------------------------------------------------
 
-GUIDE = ("What to do (skill dont-break-things): [BREAKING] = a validated contract is broken. If the request "
+GUIDE = ("What to do: [BREAKING] = a validated contract is broken. If the request "
          "does not explicitly target it, restore it (optional parameter with the old default, alias for the old "
          "name, adapter). If it does, update every listed reference after checking it wants the new behavior; delete a usage only "
          "when the request asks to remove what it does. "
@@ -629,6 +657,31 @@ def _edited(data):
     return [os.path.realpath(os.path.join(cwd, p)) for p in paths if isinstance(p, str) and p]
 
 
+PATH_TOKEN_RX = re.compile(r"[\w./@+-]*\w\.\w+")
+
+
+def _opened(data):
+    """Paths the agent opened: Read's file_path, or a file named in a shell command (cat, sed, ...)."""
+    ti = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    if data.get("tool_name") == "Read":
+        return [ti["file_path"]] if isinstance(ti.get("file_path"), str) else []
+    cmd = ti.get("command")
+    cmd = " ".join(map(str, cmd)) if isinstance(cmd, list) else cmd
+    if not isinstance(cmd, str) or data.get("tool_name") == "apply_patch":
+        return []
+    return PATH_TOKEN_RX.findall(cmd)  # ponytail: a grep listing usages does not open their files
+
+
+def _note_opened(root, p, opened, cwd):
+    real = os.path.realpath(root)
+    rels = {os.path.relpath(os.path.realpath(os.path.join(cwd, o)), real) for o in opened}
+    rels = [r for r in rels if not r.startswith("..")]
+    if rels:
+        st = _state(p)
+        st["opened"] = sorted(set(st.get("opened", [])) | set(rels))[-500:]
+        _state(p, st)
+
+
 def _post_root(root, p, edited, hard, soft):
     st = _state(p)
     files = changed(root)
@@ -642,7 +695,7 @@ def _post_root(root, p, edited, hard, soft):
     else:
         todo = [f for f in files if prev.get(f) != cur[f]]
     st["hashes"] = cur
-    found = analyze(root, todo, set(files))
+    found = analyze(root, todo, set(files), asked="\n".join(st.get("asked", [])))
     live = {f["key"] for f in found}  # forget fixed findings so a later relapse is reported again
     reset = set(todo) | (set(prev) - set(cur))  # changed files, plus files reverted to HEAD
     st["seen"] = [k for k in st["seen"] if k.split("|", 1)[0] not in reset or k in live]
@@ -655,12 +708,16 @@ def _post_root(root, p, edited, hard, soft):
 
 def hook_post(data):
     sid = str(data.get("session_id") or "session")
-    edited = _edited(data)
+    edited, opened = _edited(data), _opened(data)
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd()
     hard, soft = [], []
     for root in _roots(data.get("cwd"), *edited):
         p = _path(root, sid)
         with _lock(p):
-            _post_root(root, p, edited, hard, soft)
+            if opened:
+                _note_opened(root, p, opened, cwd)
+            if data.get("tool_name") != "Read":  # reading changes nothing: no analysis
+                _post_root(root, p, edited, hard, soft)
     if hard:
         return {"decision": "block", "reason": report(hard + soft)}
     if soft:
@@ -681,7 +738,9 @@ def hook_stop(data):
                 continue
             files = changed(root)
             mine = [f for f in files if st["base"].get(f) != _hash(root, f)]
-            found = [f["text"] for f in analyze(root, mine, set(files), contracts_only=True)]
+            seen = set(st.get("opened", []))  # callers the agent opened were checked: no push-back for them
+            found = [f["text"] for f in analyze(root, mine, set(files), True, "\n".join(st.get("asked", [])))
+                     if not (f.get("files") and set(f["files"]) <= seen)]
             if not found:
                 continue
             sig = hashlib.sha1("\n".join(sorted(found)).encode()).hexdigest()
@@ -695,14 +754,24 @@ def hook_stop(data):
 
 # ponytail: kept short, it rides along with every request; the method in full lives in the skill
 PROMPT = ("dont-break-things: before changing or removing existing code, find what uses it (git grep); "
-          "purely new code needs no search. Change behavior only where the request asks for it (a place "
-          "it names, or a function it asks to fix) and keep it everywhere else: add a function or an optional "
-          "parameter rather than change a shared one. If you can't, ask first.")
+          "new code needs no search. Change behavior only where the request asks: a function it names is "
+          "changed itself, and usages that need the old behavior get it back. Elsewhere, add code rather than "
+          "change shared code. If you can't, ask first.")
 
 
 def hook_prompt(data):
-    if not _roots(data.get("cwd") or os.getcwd()):
+    roots = _roots(data.get("cwd") or os.getcwd())
+    if not roots:
         return None
+    prompt, sid = data.get("prompt"), str(data.get("session_id") or "session")
+    if isinstance(prompt, str) and prompt.strip():
+        for root in roots:
+            with contextlib.suppress(OSError):  # no state, still the reminder
+                p = _path(root, sid)
+                with _lock(p):
+                    st = _state(p)
+                    st["asked"] = (st.get("asked", []) + [prompt[:4000]])[-3:]  # the session's last 3 requests
+                    _state(p, st)
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": PROMPT}}
 
 

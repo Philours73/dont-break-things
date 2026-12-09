@@ -89,7 +89,7 @@ To get the real-time sentinel in Codex with a skill-only install, add this to `~
 ```json
 {
   "hooks": {
-    "PostToolUse": [{ "matcher": "Edit|Write|Bash", "hooks": [
+    "PostToolUse": [{ "matcher": "Edit|Write|Bash|Read", "hooks": [
       { "type": "command", "command": "python3 /ABSOLUTE/PATH/dont-break-things/scripts/sentinel.py hook-post", "timeout": 15 }
     ]}],
     "Stop": [{ "hooks": [
@@ -118,12 +118,12 @@ flowchart LR
 1. **Before editing: map the impact.** For each existing symbol it touches, the agent lists the dependents (`git grep`). It also says whether the request *targets* the symbol's behavior or only touches it as *collateral*.
 2. **Pick the least invasive strategy.** It takes the first rung that works:
    - a pure addition;
-   - a compatible extension (an optional parameter whose default is the old behavior);
+   - a compatible extension (an optional parameter whose default is the old behavior), for code the request does not target;
    - a wrapper;
    - a targeted change with every dependent updated;
    - asking you, when nothing non-breaking fits.
 3. **While editing: the sentinel.** After each edit, `[BREAKING]` findings block the agent with the exact locations to fix. `[CHECK]` findings are passed to it as context.
-4. **Before stopping: the final sweep.** If a contract is still broken, a changed function still has callers in files the agent never touched, or a function was removed together with its usages, the agent is sent back once. The sweep never loops.
+4. **Before stopping: the final sweep.** If a contract is still broken, a changed function still has callers in files the agent never opened, a signature changed incompatibly (calls through a name built at run time are not searched), or a function was removed together with its usages, the agent is sent back once. The sweep never loops.
 
 The rule behind it: **the last commit (`HEAD`) is the validated contract.** A change either targets an existing behavior because you asked for it, or leaves that behavior exactly as it was for every caller. Fixes and removals you ask for go through: the plugin only stops the side effects you did not ask for.
 
@@ -134,8 +134,8 @@ The rule behind it: **the last commit (`HEAD`) is the validated contract.** A ch
 | Function, method or class removed or renamed while still referenced | `[BREAKING]` |
 | Signature changed incompatibly, with callers in files the agent has not touched | `[BREAKING]` |
 | Test file or test function deleted, or fewer assertions | `[BREAKING]` |
-| Signature extended compatibly (new optional parameters) | `[CHECK]`: confirm the defaults keep the old behavior |
-| Body changed in a function that has usages | `[CHECK]` with the list of usages, asked again in the final sweep for callers in files the agent has not touched |
+| Signature extended compatibly (new optional parameters) | `[CHECK]`: confirm the defaults keep the old behavior, unless the request names that function |
+| Body changed in a function that has usages | `[CHECK]` with the list of usages, asked again in the final sweep for callers in files the agent has neither touched nor opened |
 | Symbol renamed but the old name kept as an alias or re-export | `[CHECK]` |
 | Symbol removed together with the usages it had at `HEAD` | `[CHECK]`, asked again in the final sweep: a feature went with it |
 | Symbol moved to another file, or removed with no reference left | `[CHECK]`: think of dynamic and external usages |
@@ -156,14 +156,14 @@ It prints a report and exits with code `2` if a contract is broken, `0` otherwis
 
 ## Under the hood
 
-- **Reminder.** With the plugin, a `UserPromptSubmit` hook adds the method to every request made inside a git repository, and adds nothing anywhere else.
+- **Reminder.** With the plugin, a `UserPromptSubmit` hook adds the method to every request made inside a git repository, and adds nothing anywhere else. It also keeps the session's last three requests, so findings on a function the request names (`normalize_email()`, `` `price` ``, `build_daily`) say to change it as asked rather than keep its old default.
 - **Baseline.** The baseline is `git HEAD`. Only files changed since `HEAD` are analyzed. Within a session, changes that were already there before the agent's first edit are treated as yours and are not blamed on the agent.
 - **Analysis.**
   - Symbols are extracted with per-language patterns that skip strings and comments.
   - References are found with `git grep`, over tracked and untracked files. A reference is a call, an import, or the name written as text: a string equal to the name or ending a path (`"send"`, `"pkg.mod:send"`), or a config value (`handler: mod.send`).
   - In test files, deleted tests and a lower assertion count are breakages.
 - **Repeats.** Each finding is reported once per session. If the agent fixes it and breaks it again, it is reported again.
-- **Final sweep.** The Stop hook sends the agent back at most once per state of the code, and it respects `stop_hook_active`.
+- **Final sweep.** The Stop hook sends the agent back at most once per state of the code, and it respects `stop_hook_active`. It skips callers the agent already opened (a `Read`, or a file named in a shell command such as `cat` or `sed`): a `grep` that only lists usages does not count.
 - **Speed.** A hook run takes about 0.1 s on a typical edit. Fixed caps (40 files, 20 reference lookups per run) keep it far below its 15 s timeout.
 - **Failure handling.** It fails open: if the sentinel crashes, the agent carries on.
 
