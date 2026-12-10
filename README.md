@@ -63,7 +63,7 @@ codex plugin add dont-break-things@dont-break-things
 **That's it. There is nothing to launch.** Once the plugin is installed, it watches every edit your agent makes, in every session and every git repository, without being invoked. Codex asks you once to trust the plugin's hooks; until then the agent runs the sentinel itself.
 
 - **What gets watched**: every file edit the agent makes, plus shell commands that change files. Claude Code edits go through Edit, Write, MultiEdit, NotebookEdit and Bash; Codex edits go through `apply_patch` and Bash. Edits you make yourself in your editor are not watched: run the sentinel by hand for those (see [Usage](#usage)).
-- **At every request**: in a git repository, the agent is told to map the impact of its change and take the least invasive option before it edits existing code. This adds about 60 tokens to each request.
+- **At every request**: in a git repository, the agent is told to find what uses the code before changing it, and to change behavior only where the request asks. This adds about 80 tokens to each request.
 - **At every edit**: the sentinel checks the change, and the final sweep runs before the agent hands back.
 - **On demand**: `/dont-break-things` or `$dont-break-things` loads the full method explicitly.
 
@@ -187,7 +187,7 @@ The sentinel is a safety net, not a proof.
 
 ## Validation
 
-- **Unit tests.** 71 tests, using the standard library only:
+- **Unit tests.** 79 tests, using the standard library only:
 
   ```bash
   python3 -m unittest discover -s tests -v

@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 # ponytail: fixed caps keep a hook run under its timeout; raise them for very large monorepos
 MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 20, 1_000_000, 5

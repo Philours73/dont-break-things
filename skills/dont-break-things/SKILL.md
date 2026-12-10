@@ -50,7 +50,7 @@ formatPrice(amount, currency = "EUR")  // ✅ existing callers unchanged
 `scripts/sentinel.py` (next to this file) compares the working tree with `HEAD`: removed or renamed symbols still referenced (in code, or by name in config and strings), incompatible signatures, deleted tests, fewer assertions. It is static (regex + `git grep`) and never runs tests or builds.
 
 - **Claude Code**: runs by itself after each edit and before you finish (always with the plugin, otherwise once this skill is loaded). Before you finish, it asks only about callers you never opened.
-- **Codex and other agents**: after each batch of edits, run `python3 <directory of this SKILL.md>/scripts/sentinel.py` even if plugin hooks may already do it. Exit code `2` means a contract is broken.
+- **Codex and other agents**: if the request came with a `dont-break-things:` reminder, the plugin's hooks are on: they check after each edit and before you finish, so act on their reports instead of running the script. Without that reminder, run `python3 <directory of this SKILL.md>/scripts/sentinel.py` after each batch of edits. Exit code `2` means a contract is broken.
 
 | Signal | Do this |
 |---|---|
