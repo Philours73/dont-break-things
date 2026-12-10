@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "skills", "dont-break-things", "scripts", "sentinel.py")
@@ -419,8 +420,16 @@ class TestAnalyze(Base):
         self.assertEqual(len(found), 1)
         self.assertFalse(found[0]["hard"])
         self.assertIn("files already modified", found[0]["text"])
-        self.assertIn("name built at run time", found[0]["text"])
-        self.assertTrue(found[0].get("stop"), "the final sweep asks once about dynamic callers")
+        self.assertIn("No call through a name built at run time found", found[0]["text"])
+        self.assertFalse(found[0].get("stop"), "the run-time search found nothing: no push-back at the end")
+
+    def test_incompatible_signature_is_asked_when_the_run_time_search_could_not_run(self):
+        self.r.replace("shop.py", "def discount(amount):", "def discount(amount, rate):")
+        self.r.replace("app.py", "discount(10)", "discount(10, 0.9)")
+        with mock.patch.object(sentinel, "MAX_LOOKUPS", 1):  # the reference lookup uses the only one
+            found = [f for f in self.r.analyze() if "discount" in f["text"]]
+        self.assertIn("are not searched", found[0]["text"])
+        self.assertTrue(found[0].get("stop"), "not searched: the final sweep still asks once")
 
     def test_compatible_extension_is_a_check(self):
         self.r.replace("shop.py", "def price(amount, currency):", 'def price(amount, currency, sep=" "):')
@@ -789,6 +798,13 @@ class TestHooks(Base):
         self.r.replace("app.py", "discount(10)", "discount(10) / 0.8 * 0.9")
         sentinel.hook_post(self.claude_edit("s1", "app.py"))
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
+    def test_stop_is_silent_once_a_new_signature_is_passed_everywhere(self):
+        self.r.replace("shop.py", "def discount(amount):", "def discount(amount, rate):")
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        self.r.replace("app.py", "discount(10)", "discount(10, 0.9)")
+        sentinel.hook_post(self.claude_edit("s1", "app.py"))
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")), "no call through a run-time name: nothing to ask")
 
     def test_stop_asks_once_about_usages_deleted_with_a_symbol(self):
         self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")

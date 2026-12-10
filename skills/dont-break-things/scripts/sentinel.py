@@ -9,7 +9,7 @@ linters, type-checkers or builds.
                          rest, each finding reported once per session; notes the files read
   sentinel.py hook-stop  Stop hook (JSON on stdin): sends the agent back once if contract
                          breakages remain, callers it never opened still rely on a changed body,
-                         or a signature changed incompatibly (dynamic callers are not searched)
+                         or a line may call a changed function through a name built at run time
   sentinel.py hook-prompt  UserPromptSubmit hook (JSON on stdin): in a git repository, puts
                          the before-you-edit method in front of the agent at every request and
                          remembers the request, to tell the functions it names from collateral ones
@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 # ponytail: fixed caps keep a hook run under its timeout; raise them for very large monorepos
 MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 20, 1_000_000, 5
@@ -535,7 +535,9 @@ def _named(name, asked):
                            or any(h.group(0).startswith("`") or h.group(1) for h in hits))
 
 
-def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=()):
+def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None):
+    searched, dyn = dyn is not None, dyn or []  # None: the run-time name search did not run (lookup cap)
+
     def f(hard, msg):
         return _finding(hard, path, o["qname"], o["line"], kind, msg)
 
@@ -583,7 +585,13 @@ def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=()):
             also = f"; direct references, in files already modified: {_locs(uses)}" if uses else ""
             return maybe(f(False, f"signature changed {change}; {runtime}. Check each passes the new "
                                   f"arguments{also}"), uses)
-        # the final sweep asks once: a call through a name built at run time is invisible to git grep
+        if searched:  # the run-time name search found nothing: reported while editing, not asked again at the end
+            if uses:
+                return f(False, f"signature changed {change}; references are in files already modified, "
+                                f"check each: {_locs(uses)}. No call through a name built at run time found")
+            return f(False, f"signature changed {change}; no reference found, direct or through a name built "
+                            f"at run time. Check external usages")
+        # not searched (lookup cap): the final sweep asks once, a call through a name built at run time is invisible to git grep
         dynamic = "calls through a name built at run time (getattr, a registry, a job or config file) are not searched"
         if uses:
             found = f(False, f"signature changed {change}; references are in files already modified, "
@@ -674,7 +682,7 @@ def analyze(root, paths, changed_set, contracts_only=False, asked=""):
                 lookups += 1  # no usage left: did it have some before, deleted with it?
                 gone = [u for u in _refs(root, name, o["kind"], "HEAD")[1]
                         if u.rsplit(":", 1)[0] != path and not TEST_RX.search(u.rsplit(":", 1)[0])]
-            dyn = []  # a removal with no reference left, or an incompatible signature: look for run-time names too
+            dyn = None  # a removal with no reference left, or an incompatible signature: look for run-time names too
             if not isinstance(refs, str) and lookups < MAX_LOOKUPS and (
                     (kind == "removed" and not refs[1]) or (kind == "sig" and not _compatible(o["sig"], n["sig"]))):
                 lookups += 1
