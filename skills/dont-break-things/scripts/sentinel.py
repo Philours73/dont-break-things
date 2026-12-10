@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 
 # ponytail: fixed caps keep a hook run under its timeout; raise them for very large monorepos
 MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 20, 1_000_000, 5
@@ -422,6 +422,91 @@ def _refs(root, name, kind, rev=None):
     return defs, uses
 
 
+def _affixes(name):
+    """Prefixes and suffixes a name built at run time would carry: build_daily -> build_ / _daily."""
+    core = name.strip("_")
+    sep = "_" if "_" in core else ""
+    parts = core.split("_") if sep else re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", core)
+    if len(parts) < 2:
+        return [], []
+    pre = [sep.join(parts[:i]) + sep for i in range(1, len(parts))]
+    suf = [sep + sep.join(parts[i:]) for i in range(1, len(parts))]
+    return [p for p in pre if len(p.strip("_")) >= 3], [s for s in suf if len(s.strip("_")) >= 3]
+
+
+def _dynamic(root, name):
+    """Lines that may call `name` through a name built at run time: getattr(m, f"build_{kind}"), "on_" + event,
+    PREFIX = "build_". Only the start or the end of the name as a string literal or a template counts."""
+    # ponytail: a short common prefix ("get_") can flag unrelated lines; they cost one question in the final sweep
+    pre, suf = _affixes(name)
+    if not pre and not suf:
+        return []
+    q = "[\"'`]"
+    rx = re.compile("|".join([q + re.escape(p) + r"(?:\{|\$\{|%[sdr(]|" + q + ")" for p in pre]
+                             + [r"(?:\}|" + q + ")" + re.escape(s) + q for s in suf]))
+    out = git(root, "grep", "-n", "-I", "-F", *[a for x in pre + suf for a in ("-e", x)], "--untracked") or ""
+    hits = []
+    for row in out.splitlines():
+        parts = row.split(":", 2)
+        if len(parts) == 3 and parts[1].isdigit() and rx.search(parts[2]):
+            hits.append(f"{parts[0]}:{parts[1]}")
+    return hits
+
+
+LIST_RX = re.compile(r"(\w+)[\"']?\s*[:=]\s*[\[(]\s*((?:[\"'][^\"'\n]*[\"']\s*,\s*)+[\"'][^\"'\n]*[\"'])\s*,?\s*[\])]")
+ITEM_RX = re.compile(r"[\"']([^\"'\n]*)[\"']")
+POS_RX = re.compile(r"(?<![\w.])(?!argv\b|args\b)[a-z_]\w*\s*\[\s*-?\d+\s*\]")
+READS_RX = re.compile(r"csv\.reader|\breader\(|\.split\(|read_csv|readlines?\(")
+
+
+def _string_lists(text):
+    """name -> (items, line) for each list or tuple of string literals bound to a name: headers, fieldnames."""
+    out = {}
+    for m in LIST_RX.finditer(text):
+        out.setdefault(m.group(1), (ITEM_RX.findall(m.group(2)), text.count("\n", 0, m.start()) + 1))
+    return out
+
+
+def _positional_readers(root, path, text):
+    """Lines indexing rows by position, in files that read data and share a constant or a data file name with path."""
+    tokens = set(re.findall(r"\b[A-Z][A-Z0-9_]{3,}\b", text)) | set(
+        re.findall(r"[\"']([\w./-]+\.(?:csv|tsv|psv|dat|txt))[\"']", text))
+    if not tokens:
+        return []
+    out = git(root, "grep", "-l", "-w", "-I", "-F", *[a for t in sorted(tokens)[:20] for a in ("-e", t)],
+              "--untracked") or ""
+    hits = []
+    for f in out.splitlines():
+        if f == path or TEST_RX.search(f) or os.path.splitext(f)[1].lower() not in LANGS:
+            continue
+        txt = _read(root, f) or ""
+        if READS_RX.search(txt):
+            hits += [f"{f}:{i}" for i, line in enumerate(txt.split("\n"), 1) if POS_RX.search(line)]
+    return hits
+
+
+def _columns(root, path, old, new):
+    """Column names reordered, inserted or removed: code reading those rows by position now reads another one."""
+    was, out, readers = _string_lists(old), [], None
+    for name, (items, line) in _string_lists(new).items():
+        before = was.get(name, ([],))[0]
+        if len(before) < 2 or items == before or items[:len(before)] == before:  # unchanged, or only appended
+            continue
+        if readers is None:
+            readers = _positional_readers(root, path, new)
+        if not readers:
+            continue
+        shifted = [c for i, c in enumerate(before) if c not in items or items.index(c) != i]
+        found = _finding(False, path, name, line, "columns",
+                         f"column order changed ({', '.join(shifted[:3])} shifted); rows read by position elsewhere "
+                         f"now get another column: {_locs(readers)}. Update each to the new positions, or add the "
+                         f"column at the end if the request allows it")
+        found["stop"] = True
+        found["files"] = sorted({r.rsplit(":", 1)[0] for r in readers})
+        out.append(found)
+    return out
+
+
 def _locs(locs):
     more = f", ... (+{len(locs) - SHOW})" if len(locs) > SHOW else ""
     return ", ".join(locs[:SHOW]) + more
@@ -450,9 +535,16 @@ def _named(name, asked):
                            or any(h.group(0).startswith("`") or h.group(1) for h in hits))
 
 
-def _judge(path, o, n, kind, refs, changed_set, gone=(), asked=""):
+def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=()):
     def f(hard, msg):
         return _finding(hard, path, o["qname"], o["line"], kind, msg)
+
+    def maybe(found, extra=()):  # lines that may call it through a name built at run time: asked once, unless opened
+        found["stop"] = True
+        found["files"] = sorted({d.rsplit(":", 1)[0] for d in [*dyn, *extra]})
+        return found
+
+    runtime = f"{len(dyn)} line(s) may call it through a name built at run time: {_locs(dyn)}"
 
     if isinstance(refs, str):
         verb = {"removed": "removed or renamed", "sig": "signature changed", "body": "body changed"}[kind]
@@ -469,6 +561,8 @@ def _judge(path, o, n, kind, refs, changed_set, gone=(), asked=""):
                              f"Fine if the request asks to remove what they did; otherwise restore it")
             found["stop"] = True
             return found
+        if dyn:
+            return maybe(f(False, f"removed; no direct reference left, but {runtime}. Check each"))
         return f(False, "removed; no reference left in the repo. Check dynamic or external usages "
                         "(public API, routes, serialization, strings, reflection)")
     if kind == "sig":
@@ -484,7 +578,11 @@ def _judge(path, o, n, kind, refs, changed_set, gone=(), asked=""):
         untouched = [u for u in uses if u.rsplit(":", 1)[0] not in changed_set]
         if untouched:
             return f(True, f"incompatible signature {change}; {len(untouched)} reference(s) in unmodified "
-                           f"files: {_locs(untouched)}")
+                           f"files: {_locs(untouched)}" + (f"; {runtime}" if dyn else ""))
+        if dyn:  # the final sweep skips it once the agent has opened or changed those files
+            also = f"; direct references, in files already modified: {_locs(uses)}" if uses else ""
+            return maybe(f(False, f"signature changed {change}; {runtime}. Check each passes the new "
+                                  f"arguments{also}"), uses)
         # the final sweep asks once: a call through a name built at run time is invisible to git grep
         dynamic = "calls through a name built at run time (getattr, a registry, a job or config file) are not searched"
         if uses:
@@ -576,9 +674,16 @@ def analyze(root, paths, changed_set, contracts_only=False, asked=""):
                 lookups += 1  # no usage left: did it have some before, deleted with it?
                 gone = [u for u in _refs(root, name, o["kind"], "HEAD")[1]
                         if u.rsplit(":", 1)[0] != path and not TEST_RX.search(u.rsplit(":", 1)[0])]
-            found = _judge(path, o, n, kind, refs, changed_set, gone, asked)
+            dyn = []  # a removal with no reference left, or an incompatible signature: look for run-time names too
+            if not isinstance(refs, str) and lookups < MAX_LOOKUPS and (
+                    (kind == "removed" and not refs[1]) or (kind == "sig" and not _compatible(o["sig"], n["sig"]))):
+                lookups += 1
+                known = set(refs[0]) | set(refs[1])
+                dyn = [d for d in _dynamic(root, name) if d not in known]
+            found = _judge(path, o, n, kind, refs, changed_set, gone, asked, dyn)
             if found and (found["hard"] or found.get("stop") or not contracts_only):
                 out.append(found)
+        out += _columns(root, path, old, new)  # always asked about in the final sweep, unless the readers were opened
     return out
 
 
@@ -738,7 +843,7 @@ def hook_stop(data):
                 continue
             files = changed(root)
             mine = [f for f in files if st["base"].get(f) != _hash(root, f)]
-            seen = set(st.get("opened", []))  # callers the agent opened were checked: no push-back for them
+            seen = set(st.get("opened", [])) | set(mine)  # callers it opened or changed were checked: no push-back
             found = [f["text"] for f in analyze(root, mine, set(files), True, "\n".join(st.get("asked", [])))
                      if not (f.get("files") and set(f["files"]) <= seen)]
             if not found:

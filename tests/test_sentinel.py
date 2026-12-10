@@ -525,6 +525,138 @@ class TestAnalyze(Base):
         self.assertEqual(sentinel.changed(bare), [])
 
 
+# --- calls through a name built at run time, columns read by position ----------------------
+
+REPORTS = {
+    "reports/__init__.py": "",
+    "reports/daily.py": "def build_daily(orders):\n    return len(orders)\n",
+    "scheduler.py": 'import importlib\n\n\ndef run_job(kind, orders):\n'
+                    '    module = importlib.import_module(f"reports.{kind}")\n'
+                    '    return getattr(module, f"build_{kind}")(orders)\n',
+    "cli.py": "from reports.daily import build_daily\n\nprint(build_daily([]))\n",
+}
+
+ORDERS = {
+    "settings.py": 'ORDERS_CSV = "orders.csv"\n',
+    "export.py": 'import csv\n\nfrom settings import ORDERS_CSV\n\nHEADER = ["id", "customer", "amount"]\n\n\n'
+                 'def write(rows):\n    with open(ORDERS_CSV, "w", newline="") as fh:\n'
+                 '        csv.writer(fh).writerows([HEADER, *rows])\n',
+    "reconcile.py": 'import csv\n\nfrom settings import ORDERS_CSV\n\n\ndef total():\n'
+                    '    with open(ORDERS_CSV, newline="") as fh:\n'
+                    '        return sum(float(r[2]) for r in list(csv.reader(fh))[1:])\n',
+    "bi.py": 'import csv\n\nfrom settings import ORDERS_CSV\n\n\ndef customers():\n'
+             '    with open(ORDERS_CSV, newline="") as fh:\n'
+             '        return [r["customer"] for r in csv.DictReader(fh)]\n',
+}
+
+
+def edit(r, sid, rel):
+    return {"session_id": sid, "cwd": r.root, "tool_name": "Edit", "tool_input": {"file_path": r.path(rel)}}
+
+
+def stop(r, sid):
+    return {"session_id": sid, "cwd": r.root, "hook_event_name": "Stop", "stop_hook_active": False}
+
+
+class TestRuntimeNames(Base):
+    def add_day(self, r, update_cli=True):
+        r.replace("reports/daily.py", "def build_daily(orders):", "def build_daily(orders, day):")
+        if update_cli:
+            r.replace("cli.py", "build_daily([])", "build_daily([], None)")
+
+    def edit_in_session(self, r):
+        self.add_day(r, update_cli=False)
+        sentinel.hook_post(edit(r, "s1", "reports/daily.py"))
+        r.replace("cli.py", "build_daily([])", "build_daily([], None)")
+        sentinel.hook_post(edit(r, "s1", "cli.py"))
+
+    def test_affixes(self):
+        self.assertEqual(sentinel._affixes("build_daily"), (["build_"], ["_daily"]))
+        self.assertEqual(sentinel._affixes("sendOrderEmail"), (["send", "sendOrder"], ["OrderEmail", "Email"]))
+        self.assertEqual(sentinel._affixes("price"), ([], []))
+        self.assertEqual(sentinel._affixes("to_x"), ([], []), "too short to mean anything")
+
+    def test_signature_change_points_at_the_run_time_call(self):
+        r = self.repo(REPORTS)
+        self.add_day(r)
+        found = r.analyze()
+        self.assertEqual(len(found), 1, self.texts(found))
+        self.assertFalse(found[0]["hard"])
+        self.assertTrue(found[0]["stop"])
+        self.assertIn("built at run time: scheduler.py:6", found[0]["text"])
+        self.assertIn("scheduler.py", found[0]["files"])
+
+    def test_breaking_signature_also_lists_the_run_time_call(self):
+        r = self.repo(REPORTS)
+        self.add_day(r, update_cli=False)
+        found = r.analyze()
+        self.assertTrue(found[0]["hard"], found[0]["text"])
+        self.assertIn("cli.py:3", found[0]["text"])
+        self.assertIn("scheduler.py:6", found[0]["text"])
+
+    def test_removal_with_only_a_run_time_call_left(self):
+        r = self.repo({k: v for k, v in REPORTS.items() if k != "cli.py"})
+        r.write({"reports/daily.py": "VERSION = 1\n"})
+        found = r.analyze()
+        self.assertEqual(len(found), 1, self.texts(found))
+        self.assertIn("no direct reference left, but 1 line(s) may call it", found[0]["text"])
+
+    def test_plain_strings_are_not_run_time_calls(self):
+        r = self.repo(dict(REPORTS, **{"notes.py": 'LABEL = "build_daily report"\nTAG = "daily"\n'}))
+        self.add_day(r)
+        self.assertNotIn("notes.py", self.texts(r.analyze()))
+
+    def test_stop_asks_about_the_run_time_call_once(self):
+        r = self.repo(REPORTS)
+        self.edit_in_session(r)
+        out = sentinel.hook_stop(stop(r, "s1"))
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("scheduler.py:6", out["reason"])
+        self.assertIsNone(sentinel.hook_stop(stop(r, "s1")))
+
+    def test_stop_skips_the_run_time_call_once_opened(self):
+        r = self.repo(REPORTS)
+        self.edit_in_session(r)
+        sentinel.hook_post({"session_id": "s1", "cwd": r.root, "tool_name": "Read",
+                            "tool_input": {"file_path": r.path("scheduler.py")}})
+        self.assertIsNone(sentinel.hook_stop(stop(r, "s1")))
+
+
+class TestColumns(Base):
+    def test_inserted_column_points_at_positional_readers(self):
+        r = self.repo(ORDERS)
+        r.replace("export.py", '"customer", "amount"', '"customer", "currency", "amount"')
+        found = r.analyze()
+        self.assertEqual(len(found), 1, self.texts(found))
+        self.assertFalse(found[0]["hard"])
+        self.assertTrue(found[0]["stop"])
+        self.assertIn("amount shifted", found[0]["text"])
+        self.assertIn("reconcile.py:8", found[0]["text"])
+        self.assertNotIn("bi.py", found[0]["text"], "reading by column name is safe")
+
+    def test_appended_column_is_silent(self):
+        r = self.repo(ORDERS)
+        r.replace("export.py", '"customer", "amount"', '"customer", "amount", "currency"')
+        self.assertEqual(r.analyze(), [])
+
+    def test_no_positional_reader_is_silent(self):
+        r = self.repo({k: v for k, v in ORDERS.items() if k != "reconcile.py"})
+        r.replace("export.py", '"customer", "amount"', '"customer", "currency", "amount"')
+        self.assertEqual(r.analyze(), [])
+
+    def test_hooks_report_then_ask_once_unless_readers_were_updated(self):
+        r = self.repo(ORDERS)
+        r.replace("export.py", '"customer", "amount"', '"customer", "currency", "amount"')
+        out = sentinel.hook_post(edit(r, "s1", "export.py"))
+        self.assertNotIn("decision", out, "while editing it is only context")
+        self.assertIn("column order changed", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("reconcile.py:8", sentinel.hook_stop(stop(r, "s1"))["reason"])
+        sentinel.hook_post(edit(r, "s2", "export.py"))
+        r.replace("reconcile.py", "r[2]", "r[3]")
+        sentinel.hook_post(edit(r, "s2", "reconcile.py"))
+        self.assertIsNone(sentinel.hook_stop(stop(r, "s2")))
+
+
 # --- hooks: Claude Code and Codex payload contracts -----------------------------------------
 
 class TestHooks(Base):

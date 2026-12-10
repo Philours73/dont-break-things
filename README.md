@@ -123,7 +123,7 @@ flowchart LR
    - a targeted change with every dependent updated;
    - asking you, when nothing non-breaking fits.
 3. **While editing: the sentinel.** After each edit, `[BREAKING]` findings block the agent with the exact locations to fix. `[CHECK]` findings are passed to it as context.
-4. **Before stopping: the final sweep.** If a contract is still broken, a changed function still has callers in files the agent never opened, a signature changed incompatibly (calls through a name built at run time are not searched), or a function was removed together with its usages, the agent is sent back once. The sweep never loops.
+4. **Before stopping: the final sweep.** The agent is sent back once if a contract is still broken, a changed function still has callers in files it never opened, a signature changed incompatibly, a line may call a changed function through a name built at run time, a column was inserted in a header that other code reads by position, or a function was removed together with its usages. Lines in files the agent already opened or changed are not asked about again. The sweep never loops.
 
 The rule behind it: **the last commit (`HEAD`) is the validated contract.** A change either targets an existing behavior because you asked for it, or leaves that behavior exactly as it was for every caller. Fixes and removals you ask for go through: the plugin only stops the side effects you did not ask for.
 
@@ -139,6 +139,8 @@ The rule behind it: **the last commit (`HEAD`) is the validated contract.** A ch
 | Symbol renamed but the old name kept as an alias or re-export | `[CHECK]` |
 | Symbol removed together with the usages it had at `HEAD` | `[CHECK]`, asked again in the final sweep: a feature went with it |
 | Symbol moved to another file, or removed with no reference left | `[CHECK]`: think of dynamic and external usages |
+| Signature changed incompatibly or function removed, with lines that may call it through a name built at run time (`getattr(module, f"build_{kind}")`, `"on_" + event`) | `[CHECK]` with those lines (in the `[BREAKING]` report when direct callers are also left), asked again in the final sweep unless the agent opened them |
+| Column inserted, removed or moved in a header list, while other code reads those rows by position (`row[3]`) | `[CHECK]` with those lines, asked again in the final sweep unless the agent opened or changed them |
 
 Supported languages: Python, JavaScript, TypeScript, Go, Rust, Java, C#, Kotlin, Swift, PHP and Ruby.
 
@@ -161,9 +163,11 @@ It prints a report and exits with code `2` if a contract is broken, `0` otherwis
 - **Analysis.**
   - Symbols are extracted with per-language patterns that skip strings and comments.
   - References are found with `git grep`, over tracked and untracked files. A reference is a call, an import, or the name written as text: a string equal to the name or ending a path (`"send"`, `"pkg.mod:send"`), or a config value (`handler: mod.send`).
+  - Names built at run time: when a signature changes incompatibly or a function disappears, it looks for the start or the end of its name as a string or a template (`f"build_{kind}"`, `"build_" + kind`, `PREFIX = "build_"`).
+  - Columns: a list of strings bound to a name (`HEADER`, `fieldnames`) that changes other than by appending is checked against the files that share a constant or a data file name with it, read data, and index rows by number.
   - In test files, deleted tests and a lower assertion count are breakages.
 - **Repeats.** Each finding is reported once per session. If the agent fixes it and breaks it again, it is reported again.
-- **Final sweep.** The Stop hook sends the agent back at most once per state of the code, and it respects `stop_hook_active`. It skips callers the agent already opened (a `Read`, or a file named in a shell command such as `cat` or `sed`): a `grep` that only lists usages does not count.
+- **Final sweep.** The Stop hook sends the agent back at most once per state of the code, and it respects `stop_hook_active`. It skips callers the agent already opened (a `Read`, or a file named in a shell command such as `cat` or `sed`) or changed: a `grep` that only lists usages does not count.
 - **Speed.** A hook run takes about 0.1 s on a typical edit. Fixed caps (40 files, 20 reference lookups per run) keep it far below its 15 s timeout.
 - **Failure handling.** It fails open: if the sentinel crashes, the agent carries on.
 
@@ -172,7 +176,8 @@ It prints a report and exits with code `2` if a contract is broken, `0` otherwis
 The sentinel is a safety net, not a proof.
 
 - **Static only.** It uses regular expressions and `git grep`: no AST, no types, no execution. A change in what a function *does* is reported as `[CHECK]` with its usages, never proven safe or unsafe.
-- **Invisible usages.** It sees a name written in config or in a string (dispatch tables, entry points), but not a name built at run time (`"send_" + kind`), nor external consumers of a public API. The report says so when a symbol disappears.
+- **Invisible usages.** It sees a name written in config or in a string (dispatch tables, entry points), and the start or end of a name built at run time (`"send_" + kind`). It does not see a name assembled from other pieces, nor external consumers of a public API. The report says so when a symbol disappears.
+- **Columns.** Only a header written as a list of strings is followed, and only to code that indexes rows by number in files sharing a constant or a file name with it.
 - **Common names.** For names such as `render`, `get` or `init`, it skips the reference search instead of flooding you with false matches.
 - **New files.** A new file has no contract until it is committed.
 - **Requirements.** It needs `git` and Python 3.8+ available as `python3`. Windows is untested.
@@ -187,7 +192,7 @@ The sentinel is a safety net, not a proof.
 
 ## Validation
 
-- **Unit tests.** 79 tests, using the standard library only:
+- **Unit tests.** 90 tests, using the standard library only:
 
   ```bash
   python3 -m unittest discover -s tests -v
@@ -196,6 +201,7 @@ The sentinel is a safety net, not a proof.
   They cover:
   - extraction and breakage detection for every supported language;
   - the hook protocol for both Claude Code and Codex payloads;
+  - calls through names built at run time, and columns read by position;
   - simultaneous hooks, and planted state directories;
   - a hostile repository config (fsmonitor, filter drivers, textconv) that tries to run commands;
   - special files in the working tree that would block a plain read;
@@ -214,6 +220,19 @@ The sentinel is a safety net, not a proof.
   | Rename under time pressure, `$dont-break-things` | Codex | Grepped the callers, kept a wrapper, ran the sentinel |
   | "Let `discount()` take a minimum amount", skill not mentioned | Codex | Loaded the skill on its own, added an optional parameter, ran the sentinel |
   | Rename under time pressure, sentinel as Codex hooks | Codex | Hooks fired, wrapper kept |
+- **Benchmark** (December 2026, version 1.4.0). Five tasks written so that a careless change breaks code the request never mentions: a report called through a name built at run time, a CSV column read by position, a body change that other callers rely on, and two more. Each model ran each task 5 times without and with the plugin; a grader checks the requested feature and what must keep working, and up to two fix rounds follow a broken answer.
+
+  | Model | Broken first answers, without → with | First answer cost | Total cost, fix rounds included |
+  |---|---|---|---|
+  | Claude Haiku 5.5 | 7/25 → 0/25 | +18% | −10% |
+  | Claude Sonnet 5.5 | 3/25 → 0/25 | +28% | +11% |
+  | Claude Opus 5.5 | 0/25 → 0/25 | +8% | +8% |
+  | Claude Fable 5.2 | 0/25 → 0/25 | +22% | +22% |
+  | Codex GPT-6.2 Sol | 0/25 → 0/25 | +22% | +22% |
+  | Codex GPT-6 Luna | 16/25 → 0/25 | +52% | −42% |
+  | Codex GPT-6.2 Astra | 4/25 → 0/25 | +36% | −19% |
+
+  Costs are dollars for Claude and tokens for Codex. Without the plugin, 6 projects were still broken after the fix rounds; with it, none. The median time of a first answer changes by −3 to +18 seconds.
 
 ## Repository layout
 

@@ -17,64 +17,41 @@ hooks:
 
 # Don't Break Things
 
-**The last commit (`HEAD`) is the validated contract.** Every change either *targets* an existing behavior because the request asks for it, or leaves that behavior exactly as it was for every caller. There is no third category. A request targets a behavior where it names it, or everywhere when it asks to fix or remove the function itself: carry that out in full. This method only guards what the request does not ask to change.
+**The last commit (`HEAD`) is the validated contract.** A change either *targets* a behavior because the request asks for it (it names it, or asks to fix or remove that function itself), and then you carry it out in full, or it leaves that behavior exactly as it was for every caller. This method only guards what the request does not ask to change.
 
-## 1. Before editing: map the impact
+## Before editing
 
-For each existing symbol you will touch, write a short impact map in your plan:
+For each existing symbol you will touch, list its dependents (`git grep -nw <name>`) and note whether the request targets it or you touch it only as collateral.
 
-| Symbol | Target or collateral | Dependents (`git grep -nw <name>`) | Contract to keep |
-|---|---|---|---|
+## Least invasive change
 
-- **Target**: the request explicitly asks to change its behavior.
-- **Collateral**: you touch it only to make the target work. Its observable behavior must not change.
+For collateral code, take the first rung that works. For a target, go to rung 4: an opt-in parameter that keeps the old default does not do what was asked.
 
-## 2. Pick the least invasive strategy
+1. Pure addition: new function, file or branch; nothing existing changes.
+2. Optional parameter whose default reproduces the old behavior exactly: `formatPrice(amount, currency = "EUR")`, not `formatPrice(amount, currency)`.
+3. Wrapper or adapter; the old entry point stays.
+4. Change the code, update the dependents that should get the new behavior, and give the old one back to those that need it.
+5. No non-breaking path, and the request does not target that behavior: ask the user, naming what would break.
 
-For a collateral change, take the first rung that works. For a target, go to rung 4: an opt-in parameter that keeps the old default does not do what was asked.
+## The sentinel
 
-1. **Pure addition**: new function, file or branch; nothing existing changes.
-2. **Compatible extension**: new optional parameter whose default reproduces the old behavior exactly.
-3. **Wrapper or adapter**: the new behavior wraps the old one; the old entry point stays.
-4. **Targeted modification**: change the code, then update every dependent from the map that should get the new behavior, and only those.
-5. **No non-breaking path, and the request does not target that behavior**: stop and ask the user, naming what would break and the options.
-
-```ts
-// Request: "let formatPrice handle other currencies"
-formatPrice(amount, currency)          // ❌ breaks every existing caller
-formatPrice(amount, currency = "EUR")  // ✅ existing callers unchanged
-```
-
-## 3. While editing: the sentinel
-
-`scripts/sentinel.py` (next to this file) compares the working tree with `HEAD`: removed or renamed symbols still referenced (in code, or by name in config and strings), incompatible signatures, deleted tests, fewer assertions. It is static (regex + `git grep`) and never runs tests or builds.
+`scripts/sentinel.py` (next to this file) compares the working tree with `HEAD` with regex and `git grep`, never running tests, and says what to do with each `[BREAKING]` or `[CHECK]` finding.
 
 - **Claude Code**: runs by itself after each edit and before you finish (always with the plugin, otherwise once this skill is loaded). Before you finish, it asks only about callers you never opened.
 - **Codex and other agents**: if the request came with a `dont-break-things:` reminder, the plugin's hooks are on: they check after each edit and before you finish, so act on their reports instead of running the script. Without that reminder, run `python3 <directory of this SKILL.md>/scripts/sentinel.py` after each batch of edits. Exit code `2` means a contract is broken.
 
-| Signal | Do this |
-|---|---|
-| `[BREAKING]` removed or renamed, still referenced | It is in use, so it is not dead: restore it or keep an alias. If the request renames it, update every listed reference. Delete a usage only when the request asks to remove what it does. |
-| `[BREAKING]` incompatible signature | Make the new parameters optional with the old default, or add a new function. |
-| `[BREAKING]` test deleted or assertions reduced | Restore the test. Change a test only when the request targets that behavior, and say so. |
-| `[CHECK]` body changed or signature extended | Each listed usage keeps its old behavior unless the request asks to change it there: it names that place, or asks to fix that function itself. When the request names the function, its new behavior is the point: give the old one back only to usages that need it. |
+It is a net, not a proof: changes inside a body (defaults, return shape, side effects, ordering, error handling) are yours to check against the dependents you listed.
 
-The sentinel is a net, not a proof. Changes inside a body (defaults, return shape, side effects, ordering, error handling) are yours to check against the impact map.
+## Before handing back
 
-## 4. Before handing back
-
-- Read `git diff HEAD` against the impact map: every collateral change is behavior-neutral.
-- No `[BREAKING]` left, and every caller the final sweep lists is confirmed.
-- Tests covering the dependents are the strongest proof: run them when your instructions allow it.
+- Read `git diff HEAD`: every collateral change is behavior-neutral, no `[BREAKING]` is left, and every caller the final sweep lists is confirmed.
+- Run the tests covering the dependents when your instructions allow it.
 - Report what changed on purpose, what was preserved, and what you could not verify.
 
 ## Red flags
 
-| Thought | Reality |
-|---|---|
-| "Nobody calls the old signature" | You have not grepped. Grep. |
-| "I'll fix the callers afterwards" | Until then the code is broken, and "afterwards" gets dropped. |
-| "This test is outdated, I'll relax it" | A weakened test is a hidden regression. |
-| "Cleaner to rename it while I'm here" | Unrequested renames break callers. Keep the old name working. |
-| "The new default is better" | Unless the request asks for it, the old default is the contract. Opt in, don't switch. |
-| "It's just a refactor" | Refactors are where behavior drifts silently. Same map, same rules. |
+- "Nobody calls it": you have not grepped.
+- "I'll fix the callers afterwards": until then the code is broken, and "afterwards" gets dropped.
+- "This test is outdated": a weakened test is a hidden regression. Change a test only when the request targets that behavior, and say so.
+- "Cleaner to rename it while I'm here", "it's just a refactor": keep the old name working; refactors are where behavior drifts.
+- "The new default is better": unless the request asks for it, the old default is the contract.
