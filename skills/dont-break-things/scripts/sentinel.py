@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""dont-break-things sentinel: compares the working tree with validated code (git HEAD).
+"""dont-break-things sentinel: compares the working tree with validated code (git HEAD; in a session, HEAD
+when it started, the uncommitted work found then being the user's).
 
 Static analysis (regex + git grep), standard library only. It never runs tests,
 linters, type-checkers or builds.
@@ -12,11 +13,16 @@ linters, type-checkers or builds.
                          or a line may call a changed function through a name built at run time
   sentinel.py hook-prompt  UserPromptSubmit hook (JSON on stdin): in a git repository, puts
                          the before-you-edit method in front of the agent at every request and
-                         remembers the request, to tell the functions it names from collateral ones
+                         remembers the request, to tell the functions it names from collateral ones;
+                         at the first request, fixes the session's baseline (HEAD, fingerprints of
+                         the uncommitted work)
   sentinel.py --version
 """
+import builtins
 import contextlib
+import glob
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -25,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 
 # ponytail: fixed caps keep a hook run under its timeout; raise them for very large monorepos
 MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 20, 1_000_000, 5
@@ -41,6 +47,12 @@ RS_RX = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\(?:u\{[0-9a-fA-F]+\}|.)|[^\'\\])\'
 TEST_RX = re.compile(r"(^|/)(tests?|__tests__|specs?)/|(^|/)test_[^/]*\.py$|_test\.(py|go|rb)$"
                      r"|\.(test|spec)\.[cm]?[jt]sx?$|(Test|Tests|Spec)\.(java|kt|cs|swift)$|_spec\.rb$")
 ASSERT_RX = re.compile(r"\b(assert\w*|expect\s*\(|should\b|t\.(Error|Fatal)\w*|XCTAssert\w*)")
+REMOVE_RX = re.compile(r"\b(?:remov|delet|retir)(?:e|es|ed|ing)\b|\bdrop(?:s|ped|ping)?\b|\bget\s+rid\s+of\b"
+                       r"|\brip\s+out\b|\bsunset\b", re.I)  # a request to take something away
+GEN_RX = re.compile(r"\bfunction\s*\*|^\s*(?:\w+\s+)*\*\s*\w+\s*\(")  # function* f(), *items() in a class
+IMPORT_RX = re.compile(r"^\s*(?:from\s+\S+\s+import|import|use|export\s*\{[^}]*\}\s*from)\b|\brequire\s*\(")
+CONST_RX = re.compile(r"^(?:export\s+)?(?:(?:pub(?:\([^)]*\))?|public|const|static|final|readonly|let|var|val)\s+)*"
+                      r"(?P<name>[A-Z][A-Z0-9_]*[A-Z0-9])\s*(?::[^=\n]*)?=(?![=>~])(?P<value>.*)$")
 
 MOD = (r"(?:(?:public|private|protected|internal|static|final|abstract|override|virtual|async"
        r"|synchronized|sealed|partial|extern|unsafe|new)\s+)")
@@ -161,22 +173,26 @@ def _blob_id(root, path, size):
     return algo(b"blob %d\0" % len(data) + data).hexdigest()
 
 
-def changed(root):
-    """Files modified or deleted relative to HEAD (staged or not).
+def changed(root, base=None):
+    """Files modified or deleted relative to the baseline (staged or not): HEAD, or the session's (see _pin).
 
     Plumbing only (diff-index, ls-tree): no textconv, no external diff, no submodule status.
     """
-    paths = [p for p in (git(root, "diff-index", "--ignore-submodules", "--name-only", "-z", "HEAD", "--") or "").split("\0") if p]
+    rev, wip = (base["rev"], base["wip"]) if base else ("HEAD", {})
+    paths = [p for p in (git(root, "diff-index", "--ignore-submodules", "--name-only", "-z", rev, "--") or "").split("\0") if p]
+    listed = set(paths)
+    paths += [p for p in wip if p not in listed]  # the user's work reverted by the agent no longer differs from rev
     if not paths:
         return []
-    # diff-index trusts stat data: drop files merely touched (same content as HEAD)
-    blob = {}
-    for row in (git(root, "ls-tree", "-r", "-z", "HEAD", "--", *paths[:1000]) or "").split("\0"):
+    # diff-index trusts stat data: drop files merely touched (same content as the baseline)
+    blob, plain = {}, [p for p in paths if p not in wip][:1000]
+    for row in (plain and git(root, "ls-tree", "-r", "-z", rev, "--", *plain) or "").split("\0"):
         meta, _, path = row.partition("\t")
         parts = meta.split()
         if len(parts) == 3 and parts[1] == "blob":
             blob[path] = parts[2]
-    return [p for p in paths if p not in blob or blob[p] != _blob_id(root, p, len(blob[p]))]
+    return [p for p in paths if (_hash(root, p) != wip[p] if p in wip else
+                                 p not in blob or blob[p] != _blob_id(root, p, len(blob[p])))]
 
 
 def _read(root, path):
@@ -353,9 +369,15 @@ def extract(text, path):
         while key in out:
             key, n = f"{qname}#{n}", n + 1
         body = "\n".join(line.strip() for line in lines[f["s"]:f["e"] + 1] if line.strip())
-        out[key] = {"kind": f["kind"], "name": f["name"], "qname": qname, "line": f["s"] + 1,
+        out[key] = {"kind": f["kind"], "name": f["name"], "qname": qname, "line": f["s"] + 1, "end": f["e"] + 1,
                     "sig": None if f["kind"] == "class" else _sig(lines, f["s"], f["col"]),
                     "body": hashlib.sha1(body.encode()).hexdigest()[:12]}
+        if f["kind"] == "func":  # what a call returns: a value, a promise, or an iterator read once
+            head = clean[f["s"]].split("{", 1)[0]
+            out[key]["async"] = bool(re.search(r"\basync\b", head))
+            # ponytail: a yield in a nested function counts too
+            out[key]["gen"] = bool(GEN_RX.search(head) or ext in (".py", ".pyi") and any(
+                re.search(r"\byield\b", c) for c in clean[f["s"] + 1:f["e"] + 1]))
     return out
 
 
@@ -507,6 +529,154 @@ def _columns(root, path, old, new):
     return out
 
 
+def _code(line, mode):
+    """The line without its trailing comment; strings are kept, they are part of a value."""
+    masked = STR_RX.sub(lambda m: "x" * len(m.group(0)), line)
+    cut = masked.find("#" if mode == "indent" else "//")
+    return line if cut < 0 else line[:cut]
+
+
+def _consts(text, path):
+    """NAME -> (value, line) for each top-level constant (an UPPER_CASE name): a value other modules read."""
+    mode, out, lines = LANGS[os.path.splitext(path)[1].lower()][0], {}, text.split("\n")
+    lists = _string_lists(text)  # column names: _columns judges those
+
+    def depth(s):
+        s = STR_RX.sub("", s)
+        return sum(s.count(c) for c in "([{") - sum(s.count(c) for c in ")]}")
+
+    for i, line in enumerate(lines):
+        m = CONST_RX.match(line)
+        if not m or len(m.group("name")) < 3 or m.group("name") in out or m.group("name") in lists:
+            continue
+        parts, j = [_code(m.group("value"), mode)], i
+        d = depth(parts[0])
+        while d > 0 and j + 1 < len(lines) and j - i < 30:  # a dict or a list spread over several lines
+            j += 1
+            parts.append(_code(lines[j], mode))
+            d += depth(parts[-1])
+        out[m.group("name")] = (re.sub(r"\s+", " ", " ".join(parts)).strip().rstrip(";").strip(), i + 1)
+    return out
+
+
+def _constants(root, path, old, new, changed_set, asked, budget):
+    """Top-level constants whose value changed: every module that reads one changes behavior with it."""
+    was, out, used = _consts(old, path), [], 0
+    for name, (value, line) in _consts(new, path).items():
+        before = was.get(name, (None,))[0]
+        if before is None or re.sub(r"\s+", "", before) == re.sub(r"\s+", "", value) or used >= budget:
+            continue
+        used += 1
+        uses = []
+        for row in (git(root, "grep", "-n", "-w", "-I", "-F", "-e", name, "--untracked") or "").splitlines():
+            parts = row.split(":", 2)
+            if (len(parts) == 3 and parts[1].isdigit() and not TEST_RX.search(parts[0])
+                    and not IMPORT_RX.search(parts[2]) and (parts[0], int(parts[1])) != (path, line)):
+                uses.append(f"{parts[0]}:{parts[1]}")
+        change = f"{before[:40]} -> {value[:40]}"
+        untouched = [u for u in uses if u.rsplit(":", 1)[0] not in changed_set]
+        if untouched and _named(name, asked):
+            msg = (f"value changed as the request asks ({change}); {len(untouched)} usage(s) in files left untouched "
+                   f"read it: {_locs(untouched)}. Check each still works with the new value; give the old one back only "
+                   f"where it is needed")
+        elif untouched:
+            msg = (f"value changed ({change}); {len(untouched)} usage(s) in files left untouched read it: "
+                   f"{_locs(untouched)}. Each keeps the old value unless the request asks to change it there: give "
+                   f"the new value a constant of its own for the usages that need it")
+        elif uses:
+            out.append(_finding(False, path, name, line, "const", f"value changed ({change}); confirm what "
+                                                                  f"{len(uses)} usage(s) expect: {_locs(uses)}"))
+            continue
+        else:
+            continue
+        found = _finding(False, path, name, line, "const", msg)
+        found["stop"] = True
+        found["files"] = sorted({u.rsplit(":", 1)[0] for u in untouched})
+        out.append(found)
+    return out, used
+
+
+def _chain(root, uses, budget):
+    """Callers of a function turned async, level by level: the functions holding these usages, then their own
+    callers. Returns (levels, files that must change, lookups): a caller must change if what it calls is async."""
+    levels, must, done, cache, used = [], set(), set(), {}, 0
+    frontier = [(u, True) for u in uses]
+    for depth in range(3):
+        level, holders = [], []
+        for u, forced in frontier:
+            f, ln = u.rsplit(":", 1)
+            if f not in cache:
+                text = _read(root, f) or ""
+                cache[f] = (text.split("\n"), extract(text, f))
+            lines, syms = cache[f]
+            ln = int(ln)
+            if TEST_RX.search(f) or not 0 < ln <= len(lines) or IMPORT_RX.search(lines[ln - 1]):
+                continue
+            if forced and os.path.splitext(f)[1].lower() in LANGS:  # a name in a config file is not fixed there
+                must.add(f)
+            box = [s for s in syms.values() if s["kind"] == "func" and s["line"] <= ln <= s["end"]]
+            holder = max(box, key=lambda s: s["line"]) if box else None  # the innermost function
+            level.append(f"{u} in {holder['qname']}" if holder else u)
+            if holder and (f, holder["qname"]) not in done:
+                done.add((f, holder["qname"]))
+                holders.append(holder)
+        if level:
+            levels.append(level)
+        frontier = []
+        for h in holders if depth < 2 else ():
+            if used < budget and h["name"] not in GENERIC and len(h["name"]) >= 3:
+                used += 1
+                frontier += [(u, h.get("async", False)) for u in _refs(root, h["name"], "func")[1]]
+        if not frontier:
+            break
+    return levels, must, used
+
+
+def _turned(root, path, o, n, uses, changed_set, budget):
+    """A function now async, now a generator, or no longer either: what each caller gets back changed.
+    Returns (finding or None, lookups)."""
+    if (o.get("async"), o.get("gen")) == (n.get("async"), n.get("gen")):
+        return None, 0
+    if n.get("async") and not o.get("async"):
+        levels, must, used = _chain(root, uses, budget)
+        if not levels:
+            return None, used
+        noun = {".py": "a coroutine", ".pyi": "a coroutine", ".rs": "a future"}.get(os.path.splitext(path)[1].lower(), "a promise")
+        found = _finding(False, path, o["qname"], o["line"], "async",
+                         f"now async: it returns {noun} instead of its value. Each caller must await it, and a caller "
+                         f"that awaits it becomes async in turn, so its own callers must await it too, up the chain: "
+                         + "; then ".join(_locs(level) for level in levels))
+        found.update(stop=True, files=sorted(must), strict=True)  # opening a caller does not fix it: changing it does
+        return found, used
+    untouched = [u for u in uses if u.rsplit(":", 1)[0] not in changed_set and not TEST_RX.search(u.rsplit(":", 1)[0])]
+    if n.get("gen") and not o.get("gen"):
+        msg = ("now a generator: it returns an iterator, read once, instead of a list. A caller that indexes it, takes "
+               "its len() or loops over it twice gets nothing or fails: wrap the call in list(...) there")
+    else:
+        msg = (f"no longer {'async' if o.get('async') else 'a generator'}: a caller that awaits it or reads it "
+               f"lazily must change")
+    found = _finding(False, path, o["qname"], o["line"], "returns",
+                     f"{msg}. Usages{' in files left untouched' if untouched else ''}: {_locs(untouched or uses)}")
+    if untouched:
+        found.update(stop=True, files=sorted({u.rsplit(":", 1)[0] for u in untouched}))
+    return found, 0
+
+
+def _reverted(root, path, base):
+    """The user's uncommitted work in this file, found at the session start, discarded: the file is back to rev."""
+    committed = git(root, "cat-file", "blob", f"{base['rev']}:{path}")
+    if committed is None or _read(root, path) != committed:
+        return None
+    if base["wip"][path] == "absent":
+        msg = ("back, though the user had deleted it without committing: delete it again unless the request asks to "
+               "bring it back")
+    else:
+        msg = ("back to its committed version: the changes it had when the session started, not committed yet, are "
+               "gone. They are the user's work in progress: unless the request asks to discard them, restore them "
+               "(git stash pop if you stashed them, or from what you read of the file), or tell the user")
+    return _finding(True, path, "(uncommitted work)", 1, "reverted", msg)
+
+
 def _locs(locs):
     more = f", ... (+{len(locs) - SHOW})" if len(locs) > SHOW else ""
     return ", ".join(locs[:SHOW]) + more
@@ -561,7 +731,7 @@ def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None):
         if gone:  # its usages went with it: a feature was removed, the final sweep asks about it once
             found = f(False, f"removed together with {len(gone)} usage(s) it had at HEAD: {_locs(gone)}. "
                              f"Fine if the request asks to remove what they did; otherwise restore it")
-            found["stop"] = True
+            found["stop"] = not REMOVE_RX.search(asked or "")  # a request to remove something: told, not asked again
             return found
         if dyn:
             return maybe(f(False, f"removed; no direct reference left, but {runtime}. Check each"))
@@ -619,35 +789,97 @@ def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None):
     return f(False, f"body changed; confirm what {len(uses)} usage(s) expect: {_locs(uses)}")
 
 
-def _tests(path, old, new, so, sn):
-    """A validated test is a contract: deleting or weakening it is a breakage."""
-    if not new.strip():
-        return [_finding(True, path, "(test file)", 1, "tests", "test file deleted")]
-    out, names = [], {s["qname"] for s in sn.values()}
-    gone = [o["qname"] for k, o in so.items() if o["kind"] != "class" and k not in sn and o["qname"] not in names]
-    if gone:
-        out.append(_finding(True, path, "(tests)", 1, "tests-gone", f"test(s) deleted: {_locs(gone)}"))
-    a = sum(1 for line in old.split("\n") if ASSERT_RX.search(line))
-    b = sum(1 for line in new.split("\n") if ASSERT_RX.search(line))
-    if b < a:
-        out.append(_finding(True, path, "(tests)", 1, f"asserts-{b}", f"assertions reduced {a} -> {b}"))
+def _in_code(root, lit, quoted, rev):
+    """True if a file outside the tests holds `lit` as a whole string, at `rev` or (rev None) in the working tree."""
+    out = git(root, "grep", "-l", "-I", "-F", "-e", lit, *([rev] if rev else ["--untracked"])) or ""
+    for row in out.splitlines()[:20]:
+        path = row[len(rev) + 1:] if rev else row  # at a revision, rows start with "HEAD:"
+        if not TEST_RX.search(path):
+            text = git(root, "cat-file", "blob", f"{rev}:{path}") if rev else _read(root, path)
+            if text and quoted.search(text):
+                return True
+    return False
+
+
+def _went(root, body, rev, seen):
+    """Something a deleted test used that the code had at `rev` and no longer has outside the tests: a string such
+    as a route ("/orders") or a function it called. "" if all of it is still there. `seen` caches answers by token."""
+    def outside(locs):
+        return [loc for loc in locs if not TEST_RX.search(loc.rsplit(":", 1)[0])]
+
+    lits = sorted({m.group(0)[1:-1] for m in STR_RX.finditer(body) if len(m.group(0).strip()) >= 5},
+                  key=len, reverse=True)
+    calls = sorted(set(re.findall(r"(?<![\w.$])([A-Za-z_]\w{2,})\s*\(", body))
+                   - GENERIC - set(dir(builtins)) - {"describe", "test", "expect"})
+    for tok, lit in [(t, True) for t in lits[:3]] + [(t, False) for t in calls[:3]]:
+        if tok not in seen:
+            if lit:
+                quoted = re.compile(r"[\"'`]" + re.escape(tok) + r"[\"'`]")
+                seen[tok] = _in_code(root, tok, quoted, rev) and not _in_code(root, tok, quoted, None)
+            else:
+                seen[tok] = bool(outside(_refs(root, tok, "func", rev)[0])) and not outside(_refs(root, tok, "func")[0])
+        if seen[tok]:
+            return f'"{tok}"' if lit else f"{tok}()"
+    return ""
+
+
+def _tests(path, old, new, so, sn, root=None, rev="HEAD", asked=""):
+    """A validated test is a contract: deleting or weakening it is a breakage. Not when the request asks to remove
+    something and the code the test covered went with it: the test goes with the feature it checked."""
+    deleted, names = not new.strip(), {s["qname"] for s in sn.values()}
+    gone = [o for k, o in so.items() if o["kind"] != "class" and k not in sn and o["qname"] not in names]
+    covered, seen, lines = {}, {}, old.split("\n")
+    if root and gone and REMOVE_RX.search(asked or ""):
+        for o in gone[:5]:  # ponytail: tests past the fifth stay breakages, a whole module dropped is asked about
+            body = "\n".join(lines[o["line"] - 1:o["end"]])
+            what = _went(root, body, rev, seen)
+            if what:
+                covered[o["qname"]] = (what, sum(1 for line in body.split("\n") if ASSERT_RX.search(line)))
+    left = [o["qname"] for o in gone if o["qname"] not in covered]
+    out = []
+    if deleted and (left or not gone):
+        out.append(_finding(True, path, "(test file)", 1, "tests", "test file deleted"))
+    elif left:
+        out.append(_finding(True, path, "(tests)", 1, "tests-gone", f"test(s) deleted: {_locs(left)}"))
+    if covered:
+        out.append(_finding(False, path, "(tests)", 1, "tests-went",
+                            "test(s) deleted together with what they covered, now gone from the code: "
+                            + ", ".join(f"{q} ({w})" for q, (w, _) in covered.items())
+                            + ". Fine if the request asks to remove that; otherwise restore the code and these tests"))
+    if not deleted:
+        a = sum(1 for line in old.split("\n") if ASSERT_RX.search(line))
+        b = sum(1 for line in new.split("\n") if ASSERT_RX.search(line))
+        if b < a - sum(n for _, n in covered.values()):
+            out.append(_finding(True, path, "(tests)", 1, f"asserts-{b}", f"assertions reduced {a} -> {b}"))
     return out
 
 
-def analyze(root, paths, changed_set, contracts_only=False, asked=""):
-    out, lookups = [], 0
+def _old(root, path, base):
+    """The file at the baseline's commit; "" if the user had deleted it when the session started. None: no contract yet."""
+    if base and base["wip"].get(path) == "absent":
+        return ""
+    return git(root, "cat-file", "blob", f"{base['rev'] if base else 'HEAD'}:{path}")
+
+
+def analyze(root, paths, changed_set, contracts_only=False, asked="", base=None):
+    out, lookups, rev = [], 0, base["rev"] if base else "HEAD"
     for path in paths[:MAX_FILES]:
+        if base and path in base["wip"]:
+            undone = _reverted(root, path, base)
+            if undone:
+                out.append(undone)
+                continue
         if os.path.splitext(path)[1].lower() not in LANGS:
             continue
-        old = git(root, "cat-file", "blob", f"HEAD:{path}")
+        old = _old(root, path, base)
         if old is None or len(old) > MAX_BYTES:  # new file: no validated contract yet
             continue
         new = _read(root, path)
         if new is None:
             continue
         so, sn = extract(old, path), extract(new, path)
-        if TEST_RX.search(path):  # every test finding is a breakage, so the final sweep keeps them too
-            out += _tests(path, old, new, so, sn)
+        if TEST_RX.search(path):  # weakened tests are breakages, kept by the final sweep; tests gone with their code are not
+            out += [f for f in _tests(path, old, new, so, sn, root, rev, asked) if f["hard"] or not contracts_only]
             continue
         names = {s["qname"] for s in sn.values()}
         for key, o in so.items():
@@ -680,7 +912,7 @@ def analyze(root, paths, changed_set, contracts_only=False, asked=""):
             gone = ()
             if kind == "removed" and refs == ([], []) and lookups < MAX_LOOKUPS:
                 lookups += 1  # no usage left: did it have some before, deleted with it?
-                gone = [u for u in _refs(root, name, o["kind"], "HEAD")[1]
+                gone = [u for u in _refs(root, name, o["kind"], rev)[1]
                         if u.rsplit(":", 1)[0] != path and not TEST_RX.search(u.rsplit(":", 1)[0])]
             dyn = None  # a removal with no reference left, or an incompatible signature: look for run-time names too
             if not isinstance(refs, str) and lookups < MAX_LOOKUPS and (
@@ -688,9 +920,16 @@ def analyze(root, paths, changed_set, contracts_only=False, asked=""):
                 lookups += 1
                 known = set(refs[0]) | set(refs[1])
                 dyn = [d for d in _dynamic(root, name) if d not in known]
-            found = _judge(path, o, n, kind, refs, changed_set, gone, asked, dyn)
-            if found and (found["hard"] or found.get("stop") or not contracts_only):
-                out.append(found)
+            found = [_judge(path, o, n, kind, refs, changed_set, gone, asked, dyn)]
+            if n is not None and o["kind"] == "func" and not isinstance(refs, str) and refs[1]:
+                turned, used = _turned(root, path, o, n, refs[1], changed_set, MAX_LOOKUPS - lookups)
+                lookups += used
+                if turned:  # says more than "body changed"; a broken signature is reported as well
+                    found = [turned] if kind == "body" else found + [turned]
+            out += [f for f in found if f and (f["hard"] or f.get("stop") or not contracts_only)]
+        consts, used = _constants(root, path, old, new, changed_set, asked, MAX_LOOKUPS - lookups)
+        lookups += used
+        out += [f for f in consts if f.get("stop") or not contracts_only]
         out += _columns(root, path, old, new)  # always asked about in the final sweep, unless the readers were opened
     return out
 
@@ -705,8 +944,11 @@ GUIDE = ("What to do: [BREAKING] = a validated contract is broken. If the reques
          "(it names that place, or asks to fix that function itself).")
 
 
-def report(items, final=False):
-    head = "dont-break-things | baseline: HEAD (validated code)" + (" | final sweep, still unresolved:" if final else ":")
+def report(items, final=False, base=None):
+    where = "HEAD (validated code)"
+    if base and base["head"] and base["rev"] != base["head"]:  # the agent committed: its commits are still checked
+        where = f"the session start (commit {base['rev'][:7]})"
+    head = f"dont-break-things | baseline: {where}" + (" | final sweep, still unresolved:" if final else ":")
     return "\n".join([head, *items, GUIDE])
 
 
@@ -771,6 +1013,23 @@ def _edited(data):
 
 
 PATH_TOKEN_RX = re.compile(r"[\w./@+-]*\w\.\w+")
+GLOB_TOKEN_RX = re.compile(r"[\w./@+*?{},\[\]-]*[*?{\[][\w./@+*?{},\[\]-]*")
+READER_RX = re.compile(r"\b(?:cat|head|tail|sed|nl|less|more|bat|awk)\b")
+MAGIC_RX = re.compile(r"[*?\[]")
+
+
+def _braces(t):
+    """shop/{a,b}.py -> shop/a.py, shop/b.py, as the shell expands it before cat reads them."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", t)
+    return [x for part in m.group(1).split(",") for x in _braces(t[:m.start()] + part + t[m.end():])] if m else [t]
+
+
+def _command(data):
+    """The shell command the tool call ran, "" for any other tool."""
+    ti = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    cmd = ti.get("command")
+    cmd = " ".join(map(str, cmd)) if isinstance(cmd, list) else cmd
+    return cmd if isinstance(cmd, str) and data.get("tool_name") != "apply_patch" else ""
 
 
 def _opened(data):
@@ -778,16 +1037,29 @@ def _opened(data):
     ti = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
     if data.get("tool_name") == "Read":
         return [ti["file_path"]] if isinstance(ti.get("file_path"), str) else []
-    cmd = ti.get("command")
-    cmd = " ".join(map(str, cmd)) if isinstance(cmd, list) else cmd
-    if not isinstance(cmd, str) or data.get("tool_name") == "apply_patch":
+    cmd = _command(data)
+    if not cmd:
         return []
-    return PATH_TOKEN_RX.findall(cmd)  # ponytail: a grep listing usages does not open their files
+    found = PATH_TOKEN_RX.findall(cmd)  # ponytail: a grep listing usages does not open their files
+    if READER_RX.search(cmd):  # cat accounts/*.py, cat shop/{a,b}.py: a pattern read by a reader opens its files
+        found += [t for g in GLOB_TOKEN_RX.findall(cmd) if g.count("{") <= 2  # bounded expansion
+                  for t in _braces(g)[:SHOW * 10] if MAGIC_RX.search(t) or PATH_TOKEN_RX.fullmatch(t)]
+    return found
+
+
+def _expand(real, cwd, o):
+    full = os.path.join(cwd, o)
+    if not MAGIC_RX.search(o):
+        return [full]
+    head = os.path.realpath(os.path.dirname(MAGIC_RX.split(full, 1)[0]) or ".")
+    if head != real and not head.startswith(real + os.sep):  # only patterns inside the repository: no wide scan
+        return []
+    return list(itertools.islice(glob.iglob(full), MAX_FILES * 5))
 
 
 def _note_opened(root, p, opened, cwd):
     real = os.path.realpath(root)
-    rels = {os.path.relpath(os.path.realpath(os.path.join(cwd, o)), real) for o in opened}
+    rels = {os.path.relpath(os.path.realpath(x), real) for o in opened for x in _expand(real, cwd, o)}
     rels = [r for r in rels if not r.startswith("..")]
     if rels:
         st = _state(p)
@@ -795,20 +1067,52 @@ def _note_opened(root, p, opened, cwd):
         _state(p, st)
 
 
-def _post_root(root, p, edited, hard, soft):
+COMMIT_RX = re.compile(r"\bgit\b[^;&|\n]*\bcommit\b")
+
+
+def _head(root):
+    out = git(root, "rev-parse", "-q", "--verify", "HEAD")
+    return out.strip() if out else None
+
+
+def _pin(root, p, st, skip=()):
+    """Fixes the session's baseline: HEAD now, and the fingerprints of the files changed now, the user's work in
+    progress. No copy of them: in a file the user had changed, the agent's edits are compared with HEAD.
+
+    Files in `skip` (edited by the tool call that runs first, with no prompt hook before it) are left out.
+    """
+    rev = _head(root) or "HEAD"
+    wip = {f: _hash(root, f) for f in changed(root) if f not in skip}
+    st["pin"], st["base"], st["hashes"] = {"rev": rev, "head": rev, "wip": wip}, dict(wip), {}
+
+
+def _base(root, p, st, cmd=""):
+    """The session's baseline. When HEAD moves, it stays put only for the agent's own commits: what the agent
+    committed is still its change. A pull, a checkout or a commit made elsewhere moves the baseline with HEAD."""
+    pin = st.setdefault("pin", {"rev": "HEAD", "head": None, "wip": {}})  # state from an older version: HEAD
+    head = _head(root)
+    if head and head != pin["head"]:
+        ours = COMMIT_RX.search(cmd) and git(root, "merge-base", "--is-ancestor", pin["rev"], head) is not None
+        if not ours:  # ponytail: an amended commit is not a descendant, the baseline moves with it
+            pin["rev"] = head
+        pin["head"] = head
+    return pin
+
+
+def _post_root(root, p, edited, hard, soft, cmd=""):
     st = _state(p)
-    files = changed(root)
+    if "pin" not in st and "base" not in st:  # no prompt hook ran: start from now, except the files just edited
+        real = os.path.realpath(root)
+        _pin(root, p, st, {os.path.relpath(e, real) for e in edited})
+    base = _base(root, p, st, cmd)
+    files = changed(root, base)
     cur = {f: _hash(root, f) for f in files}
     prev = st.get("hashes", {})
-    if "base" not in st:  # first run: changes already present are not the agent's
-        real = os.path.realpath(root)
-        touched = {os.path.relpath(e, real) for e in edited}
-        todo = [f for f in files if f in touched]
-        st.update(base={f: h for f, h in cur.items() if f not in touched}, seen=[], stop=[])
-    else:
-        todo = [f for f in files if prev.get(f) != cur[f]]
+    todo = [f for f in files if prev.get(f) != cur[f]]
+    st.setdefault("seen", [])
+    st.setdefault("stop", [])
     st["hashes"] = cur
-    found = analyze(root, todo, set(files), asked="\n".join(st.get("asked", [])))
+    found = analyze(root, todo, set(files), asked="\n".join(st.get("asked", [])), base=base)
     live = {f["key"] for f in found}  # forget fixed findings so a later relapse is reported again
     reset = set(todo) | (set(prev) - set(cur))  # changed files, plus files reverted to HEAD
     st["seen"] = [k for k in st["seen"] if k.split("|", 1)[0] not in reset or k in live]
@@ -817,24 +1121,25 @@ def _post_root(root, p, edited, hard, soft):
             st["seen"].append(f["key"])
             (hard if f["hard"] else soft).append(f["text"])
     _state(p, st)
+    return base
 
 
 def hook_post(data):
     sid = str(data.get("session_id") or "session")
     edited, opened = _edited(data), _opened(data)
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd()
-    hard, soft = [], []
+    hard, soft, base = [], [], None
     for root in _roots(data.get("cwd"), *edited):
         p = _path(root, sid)
         with _lock(p):
             if opened:
                 _note_opened(root, p, opened, cwd)
             if data.get("tool_name") != "Read":  # reading changes nothing: no analysis
-                _post_root(root, p, edited, hard, soft)
+                base = _post_root(root, p, edited, hard, soft, _command(data))
     if hard:
-        return {"decision": "block", "reason": report(hard + soft)}
+        return {"decision": "block", "reason": report(hard + soft, base=base)}
     if soft:
-        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": report(soft)}}
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": report(soft, base=base)}}
     return None
 
 
@@ -842,19 +1147,21 @@ def hook_stop(data):
     if data.get("stop_hook_active"):
         return None
     sid = str(data.get("session_id") or "session")
-    hard = []
+    hard, base = [], None
     for root in _roots(data.get("cwd")):
         p = _path(root, sid)
         with _lock(p):
             st = _state(p)
-            if "base" not in st:  # no edit seen in this session
+            if "seen" not in st:  # no tool call seen in this session
                 continue
-            files = changed(root)
+            base = _base(root, p, st)
+            files = changed(root, base)
             mine = [f for f in files if st["base"].get(f) != _hash(root, f)]
             seen = set(st.get("opened", [])) | set(mine)  # callers it opened or changed were checked: no push-back
-            found = [f["text"] for f in analyze(root, mine, set(files), True, "\n".join(st.get("asked", [])))
-                     if not (f.get("files") and set(f["files"]) <= seen)]
+            found = [f["text"] for f in analyze(root, mine, set(files), True, "\n".join(st.get("asked", [])), base)
+                     if not (f.get("files") and set(f["files"]) <= (set(mine) if f.get("strict") else seen))]
             if not found:
+                _state(p, st)  # keeps a baseline that followed HEAD
                 continue
             sig = hashlib.sha1("\n".join(sorted(found)).encode()).hexdigest()
             if sig in st.setdefault("stop", []):  # at most one push-back per state: never loops
@@ -862,7 +1169,7 @@ def hook_stop(data):
             st["stop"].append(sig)
             _state(p, st)
             hard += found
-    return {"decision": "block", "reason": report(hard, final=True)} if hard else None
+    return {"decision": "block", "reason": report(hard, final=True, base=base)} if hard else None
 
 
 # ponytail: kept short, it rides along with every request; the method in full lives in the skill
@@ -884,6 +1191,8 @@ def hook_prompt(data):
                 with _lock(p):
                     st = _state(p)
                     st["asked"] = (st.get("asked", []) + [prompt[:4000]])[-3:]  # the session's last 3 requests
+                    if "pin" not in st and "base" not in st:  # the session starts: what is changed now is the user's
+                        _pin(root, p, st)
                     _state(p, st)
     return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": PROMPT}}
 

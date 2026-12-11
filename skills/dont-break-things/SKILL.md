@@ -17,7 +17,7 @@ hooks:
 
 # Don't Break Things
 
-**The last commit (`HEAD`) is the validated contract.** A change either *targets* a behavior because the request asks for it (it names it, or asks to fix or remove that function itself), and then you carry it out in full, or it leaves that behavior exactly as it was for every caller. This method only guards what the request does not ask to change.
+**The last commit (`HEAD`) is the validated contract**, and so is work you find uncommitted when you start: it is the user's, never discard it unless asked. A change either *targets* a behavior because the request asks for it (it names it, or asks to fix or remove that function itself), and then you carry it out in full, or it leaves that behavior exactly as it was for every caller. This method only guards what the request does not ask to change.
 
 ## Before editing
 
@@ -35,7 +35,7 @@ For collateral code, take the first rung that works. For a target, go to rung 4:
 
 ## The sentinel
 
-`scripts/sentinel.py` (next to this file) compares the working tree with `HEAD` with regex and `git grep`, never running tests, and says what to do with each `[BREAKING]` or `[CHECK]` finding.
+`scripts/sentinel.py` (next to this file) compares the working tree with `HEAD` (with the hooks, with the session's start) with regex and `git grep`, never running tests, and says what to do with each `[BREAKING]` or `[CHECK]` finding.
 
 - **Claude Code**: runs by itself after each edit and before you finish (always with the plugin, otherwise once this skill is loaded). Before you finish, it asks only about callers you never opened.
 - **Codex and other agents**: if the request came with a `dont-break-things:` reminder, the plugin's hooks are on: they check after each edit and before you finish, so act on their reports instead of running the script. Without that reminder, run `python3 <directory of this SKILL.md>/scripts/sentinel.py` after each batch of edits. Exit code `2` means a contract is broken.

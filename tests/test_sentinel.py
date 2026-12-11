@@ -666,6 +666,120 @@ class TestColumns(Base):
         self.assertIsNone(sentinel.hook_stop(stop(r, "s2")))
 
 
+CONFIG = {
+    "app/__init__.py": "",
+    "app/config.py": 'SESSION_TTL = 30 * 60  # seconds\nSUPPORT = "help@example.com"\n',
+    "app/tokens.py": "from app.config import SESSION_TTL\n\n\ndef api_token(now):\n    return now + SESSION_TTL\n",
+    "app/reset.py": "from app import config\n\n\ndef reset_link(now):\n    return now + config.SESSION_TTL\n",
+}
+
+
+class TestConstants(Base):
+    def longer(self, r):
+        r.replace("app/config.py", "30 * 60", "24 * 3600")
+
+    def test_changed_value_lists_the_modules_reading_it(self):
+        r = self.repo(CONFIG)
+        self.longer(r)
+        found = r.analyze()
+        self.assertEqual(len(found), 1, self.texts(found))
+        self.assertFalse(found[0]["hard"])
+        self.assertTrue(found[0]["stop"])
+        self.assertIn("value changed (30 * 60 -> 24 * 3600)", found[0]["text"])
+        self.assertIn("app/tokens.py:5", found[0]["text"])
+        self.assertIn("app/reset.py:5", found[0]["text"])
+        self.assertNotIn("app/tokens.py:1", found[0]["text"], "an import does not read the value")
+        self.assertEqual(found[0]["files"], ["app/reset.py", "app/tokens.py"])
+
+    def test_new_constant_or_comment_is_quiet(self):
+        r = self.repo(CONFIG)
+        r.replace("app/config.py", "# seconds", "# in seconds\nWEB_TTL = 24 * 3600")
+        self.assertEqual(r.analyze(), [])
+
+    def test_value_spread_over_lines_is_compared_whole(self):
+        r = self.repo({"limits.py": 'LIMITS = {\n    "free": 10,\n    "pro": 100,\n}\n',
+                       "api.py": "from limits import LIMITS\n\n\ndef cap(plan):\n    return LIMITS[plan]\n"})
+        r.replace("limits.py", '"free": 10', '"free": 5')
+        self.assertIn("api.py:5", self.texts(r.analyze()))
+
+    def test_request_naming_the_constant(self):
+        r = self.repo(CONFIG)
+        self.longer(r)
+        files = sentinel.changed(r.root)
+        self.assertIn("as the request asks", self.texts(
+            sentinel.analyze(r.root, files, set(files), asked="Set SESSION_TTL to a day")))
+
+    def test_stop_asks_about_modules_left_untouched(self):
+        r = self.repo(CONFIG)
+        self.longer(r)
+        sentinel.hook_post(edit(r, "s1", "app/config.py"))
+        self.assertIn("app/tokens.py:5", sentinel.hook_stop(stop(r, "s1"))["reason"])
+        self.assertIsNone(sentinel.hook_stop(stop(r, "s1")))
+
+
+CHAIN = {
+    "src/rates.ts": "export function fetchRates(): Record<string, number> {\n  return { EUR: 1 };\n}\n",
+    "src/convert.ts": 'import { fetchRates } from "./rates.ts";\n\n'
+                      "export function convert(eur: number, c: string): number {\n  return eur * fetchRates()[c];\n}\n",
+    "src/cart.ts": 'import { convert } from "./convert.ts";\n\n'
+                   "export function cartTotal(eur: number, c: string): number {\n  return convert(eur, c);\n}\n",
+    "src/invoice.ts": 'import { cartTotal } from "./cart.ts";\n\n'
+                      "export function renderInvoice(eur: number, c: string): string {\n"
+                      "  return `Total: ${cartTotal(eur, c)}`;\n}\n",
+}
+
+
+class TestReturns(Base):
+    def make_async(self, r, rel, old, new):
+        r.replace(rel, "export function", "export async function")
+        r.replace(rel, old, new)
+
+    def test_extract_tells_async_functions_and_generators(self):
+        py = sentinel.extract("async def a():\n    pass\n\n\ndef b():\n    yield 1\n\n\ndef c():\n    return 1\n", "m.py")
+        self.assertEqual({k: (v["async"], v["gen"]) for k, v in py.items()},
+                         {"a": (True, False), "b": (False, True), "c": (False, False)})
+        js = sentinel.extract("export async function f() {}\nfunction* g() {}\nconst h = async (x) => x;\n", "m.ts")
+        self.assertEqual({k: (v["async"], v["gen"]) for k, v in js.items()},
+                         {"f": (True, False), "g": (False, True), "h": (True, False)})
+
+    def test_async_lists_the_callers_up_the_chain(self):
+        r = self.repo(CHAIN)
+        self.make_async(r, "src/rates.ts", "Record<string, number> {", "Promise<Record<string, number>> {")
+        found = r.analyze()
+        self.assertEqual(len(found), 1, self.texts(found))
+        self.assertIn("now async: it returns a promise", found[0]["text"])
+        self.assertIn("src/convert.ts:4 in convert; then src/cart.ts:4 in cartTotal; then src/invoice.ts:4 in "
+                      "renderInvoice", found[0]["text"])
+        self.assertEqual(found[0]["files"], ["src/convert.ts"], "only the direct caller must change so far")
+
+    def test_stop_asks_until_every_caller_on_the_chain_changed(self):
+        r = self.repo(CHAIN)
+        self.make_async(r, "src/rates.ts", "Record<string, number> {", "Promise<Record<string, number>> {")
+        sentinel.hook_post(edit(r, "s1", "src/rates.ts"))
+        self.make_async(r, "src/convert.ts", "fetchRates()[c]", "(await fetchRates())[c]")
+        sentinel.hook_post(edit(r, "s1", "src/convert.ts"))
+        self.make_async(r, "src/cart.ts", "return convert(", "return await convert(")
+        sentinel.hook_post(edit(r, "s1", "src/cart.ts"))
+        sentinel.hook_post({"session_id": "s1", "cwd": r.root, "tool_name": "Read",
+                            "tool_input": {"file_path": r.path("src/invoice.ts")}})
+        out = sentinel.hook_stop(stop(r, "s1"))
+        self.assertIn("src/invoice.ts:4", out["reason"], "opened is not enough: it still calls cartTotal without await")
+        self.make_async(r, "src/invoice.ts", "${cartTotal(", "${await cartTotal(")
+        sentinel.hook_post(edit(r, "s1", "src/invoice.ts"))
+        self.assertIsNone(sentinel.hook_stop(stop(r, "s1")))
+
+    def test_list_turned_generator_names_the_risk(self):
+        r = self.repo({"orders.py": "def recent(rows):\n    return [r for r in rows if r]\n",
+                       "digest.py": "from orders import recent\n\n\ndef digest(rows):\n    items = recent(rows)\n"
+                                    "    return len(items), list(items)\n"})
+        r.replace("orders.py", "    return [r for r in rows if r]", "    for r in rows:\n        if r:\n            yield r")
+        found = r.analyze()
+        self.assertEqual(len(found), 1, self.texts(found))
+        self.assertIn("now a generator", found[0]["text"])
+        self.assertIn("digest.py:5", found[0]["text"])
+        self.assertTrue(found[0]["stop"])
+
+
 # --- hooks: Claude Code and Codex payload contracts -----------------------------------------
 
 class TestHooks(Base):
@@ -818,6 +932,14 @@ class TestHooks(Base):
         self.assertIn("removed together with", out["reason"])
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
 
+    def test_stop_does_not_ask_about_a_removal_the_request_asks_for(self):
+        self.ask("s1", "Remove the discount feature, we no longer offer it")
+        self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")
+        self.r.write({"app.py": 'from shop import price\n\nprint(price(1, "EUR"))\n'})
+        out = sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        self.assertIn("removed together with", out["hookSpecificOutput"]["additionalContext"], "told while editing")
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")), "not asked again at the end")
+
     def read(self, sid, rel):
         return {"session_id": sid, "cwd": self.r.root, "tool_name": "Read",
                 "tool_input": {"file_path": self.r.path(rel)}, "tool_response": {}}
@@ -841,10 +963,28 @@ class TestHooks(Base):
         sentinel.hook_post(self.shell("s1", "sed -n 1,20p app.py"))
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
 
+    def test_stop_skips_callers_read_through_a_pattern(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        sentinel.hook_post(self.shell("s1", "for f in *.py; do echo == $f; cat $f; done"))
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
+    def test_stop_skips_callers_read_through_a_brace_list(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        sentinel.hook_post(self.shell("s1", "cat {shop,app}.py"))
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
     def test_stop_still_asks_when_callers_were_only_grepped(self):
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         sentinel.hook_post(self.shell("s1", "git grep -n discount"))
+        self.assertEqual(sentinel.hook_stop(self.stop("s1"))["decision"], "block")
+
+    def test_stop_still_asks_when_a_pattern_was_only_grepped(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        sentinel.hook_post(self.shell("s1", "git grep -n discount -- '*.py'"))
         self.assertEqual(sentinel.hook_stop(self.stop("s1"))["decision"], "block")
 
     def test_stop_still_blocks_breakages_in_files_read(self):
@@ -879,6 +1019,47 @@ class TestHooks(Base):
         self.assertEqual(sentinel._state(sentinel._path(self.r.root, "s1"))["asked"],
                          ["request 2", "request 3", "request 4"])
 
+    def test_work_in_progress_at_the_request_is_the_users(self):
+        self.r.replace("shop.py", "def discount(amount):", "def discount(amount, rate):")  # the user's WIP
+        self.ask("s1", "Print a greeting in app.py")
+        self.r.replace("app.py", "print(", 'print("hi")\nprint(')
+        self.assertIsNone(sentinel.hook_post(self.claude_edit("s1", "app.py")))
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
+    def test_state_keeps_fingerprints_never_code(self):
+        self.r.replace("shop.py", "def discount(amount):", "def discount(amount, rate):")
+        self.ask("s1", "Print a greeting in app.py")
+        state_dir = os.path.dirname(sentinel._path(self.r.root, "s1"))
+        for name in os.listdir(state_dir):
+            with open(os.path.join(state_dir, name), errors="replace") as fh:
+                self.assertNotIn("def discount", fh.read(), name)
+
+    def test_discarding_the_users_uncommitted_work_is_breaking(self):
+        self.r.replace("shop.py", "def discount(amount):", "def discount(amount, rate):")
+        self.ask("s1", "The tests fail, fix them")
+        self.r.run("checkout", "--", "shop.py")
+        out = sentinel.hook_post(self.shell("s1", "git checkout -- shop.py"))
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("back to its committed version", out["reason"])
+        self.assertIn("back to its committed version", sentinel.hook_stop(self.stop("s1"))["reason"])
+
+    def test_a_commit_by_the_agent_keeps_the_baseline(self):
+        self.ask("s1", "Drop the currency argument and commit")
+        self.break_price()
+        self.assertEqual(sentinel.hook_post(self.claude_edit("s1", "shop.py"))["decision"], "block")
+        self.r.commit()
+        self.assertIsNone(sentinel.hook_post(self.shell("s1", "git commit -am 'drop currency'")), "already reported")
+        out = sentinel.hook_stop(self.stop("s1"))
+        self.assertIn("incompatible signature", out["reason"], "committed, still the agent's change")
+        self.assertIn("baseline: the session start (commit", out["reason"])
+
+    def test_head_moved_by_someone_else_moves_the_baseline(self):
+        self.ask("s1", "Tidy app.py")
+        self.break_price()
+        self.r.commit()  # the user, in another terminal
+        self.assertIsNone(sentinel.hook_post(self.claude_edit("s1", "app.py")))
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
+
     def test_stop_reports_weakened_tests(self):
         self.r.delete("tests/test_shop.py")
         sentinel.hook_post(self.claude_edit("s1", "tests/test_shop.py"))
@@ -898,6 +1079,99 @@ class TestHooks(Base):
             with self.subTest(data=data):
                 sentinel.hook_post(data)
                 sentinel.hook_stop(data)
+
+
+# --- tests removed on request, with the code they covered ----------------------------------
+
+ROUTES = '''\
+def health():
+    return 200
+
+
+def orders_v1():
+    return 200
+
+
+ROUTES = {"/health": health, "/orders": orders_v1}
+
+
+def dispatch(path):
+    return ROUTES[path]() if path in ROUTES else 404
+'''
+ROUTE_TESTS = '''\
+from routes import dispatch
+
+
+def test_health():
+    assert dispatch("/health") == 200
+
+
+def test_orders_v1():
+    assert dispatch("/orders") == 200
+    assert dispatch("/orders") != 404
+'''
+DROP_ROUTE = "Remove the deprecated /orders route; the front uses /api/v2 now."
+
+
+class TestRemovalRequests(Base):
+    def setUp(self):
+        super().setUp()
+        self.r = self.repo({"routes.py": ROUTES, "tests/test_routes.py": ROUTE_TESTS})
+
+    def drop_route(self):
+        self.r.replace("routes.py", "def orders_v1():\n    return 200\n\n\n", "")
+        self.r.replace("routes.py", ', "/orders": orders_v1', "")
+
+    def drop_test(self, name):
+        text = ROUTE_TESTS.split(f"\n\ndef {name}():")
+        rest = text[1].split("\n\n\n", 1)
+        self.r.write({"tests/test_routes.py": text[0] + "\n" + ("\n\n" + rest[1] if len(rest) > 1 else "")})
+
+    def found(self, asked):
+        files = sentinel.changed(self.r.root)
+        return sentinel.analyze(self.r.root, files, set(files), asked=asked)
+
+    def test_test_removed_with_its_route_on_request_is_a_check(self):
+        self.drop_route()
+        self.drop_test("test_orders_v1")
+        found = self.found(DROP_ROUTE)
+        self.assertFalse([f for f in found if f["hard"]], self.texts(found))
+        self.assertIn('deleted together with what they covered, now gone from the code: test_orders_v1 ("/orders")',
+                      self.texts(found))
+
+    def test_without_a_removal_request_it_stays_breaking(self):
+        self.drop_route()
+        self.drop_test("test_orders_v1")
+        texts = self.texts(f for f in self.found("Tidy up the routes module") if f["hard"])
+        self.assertIn("test(s) deleted: test_orders_v1", texts)
+        self.assertIn("assertions reduced 3 -> 1", texts)
+
+    def test_test_of_code_that_stays_is_still_breaking(self):
+        self.drop_route()
+        self.drop_test("test_health")
+        texts = self.texts(f for f in self.found(DROP_ROUTE) if f["hard"])
+        self.assertIn("test(s) deleted: test_health", texts)
+
+    def test_test_file_removed_with_its_feature(self):
+        self.r.write({"tests/test_orders.py": 'from routes import dispatch\n\n\ndef test_orders():\n'
+                                               '    assert dispatch("/orders") == 200\n'})
+        self.r.commit()
+        self.drop_route()
+        self.r.delete("tests/test_orders.py")
+        found = self.found(DROP_ROUTE)
+        self.assertFalse([f for f in found if f["hard"]], self.texts(found))
+        self.assertIn("test_orders (\"/orders\")", self.texts(found))
+
+    def test_hooks_neither_block_nor_ask_again(self):
+        sid = {"session_id": "s1", "cwd": self.r.root}
+        sentinel.hook_prompt(dict(sid, prompt=DROP_ROUTE))
+        self.drop_route()
+        self.drop_test("test_orders_v1")
+        for rel in ("routes.py", "tests/test_routes.py"):
+            out = sentinel.hook_post(dict(sid, tool_name="Write", tool_input={"file_path": self.r.path(rel)}))
+            self.assertFalse(out and "decision" in out, out)
+        out = sentinel.hook_stop(dict(sid, stop_hook_active=False))
+        self.assertNotIn("test(s) deleted", (out or {}).get("reason", ""))
 
 
 # --- command line ---------------------------------------------------------------------------

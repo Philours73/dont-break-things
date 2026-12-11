@@ -107,7 +107,7 @@ To get the real-time sentinel in Codex with a skill-only install, add this to `~
 flowchart LR
     A([Request]) --> B[Map the impact<br/><i>git grep dependents</i>]
     B --> C[Least invasive edit]
-    C --> D{Sentinel<br/>vs HEAD}
+    C --> D{Sentinel<br/>vs validated code}
     D -- "[BREAKING]" --> E[Agent repairs<br/>the contract]
     E --> D
     D -- "clean or [CHECK]" --> F{Final sweep}
@@ -123,9 +123,9 @@ flowchart LR
    - a targeted change with every dependent updated;
    - asking you, when nothing non-breaking fits.
 3. **While editing: the sentinel.** After each edit, `[BREAKING]` findings block the agent with the exact locations to fix. `[CHECK]` findings are passed to it as context.
-4. **Before stopping: the final sweep.** The agent is sent back once if a contract is still broken, a changed function still has callers in files it never opened, a line may call a changed function through a name built at run time, a column was inserted in a header that other code reads by position, or a function was removed together with its usages. A signature changed incompatibly whose callers were all updated is not asked about when that search finds no such line. Lines in files the agent already opened or changed are not asked about again. The sweep never loops.
+4. **Before stopping: the final sweep.** The agent is sent back once if a contract is still broken, a changed function still has callers in files it never opened, a line may call a changed function through a name built at run time, a column was inserted in a header that other code reads by position, a shared constant changed under modules it never opened, a function turned async still has callers that do not await it, your uncommitted work was discarded, or a function was removed together with its usages while the request asked to remove nothing. A signature changed incompatibly whose callers were all updated is not asked about when that search finds no such line. Lines in files the agent already opened or changed are not asked about again. The sweep never loops.
 
-The rule behind it: **the last commit (`HEAD`) is the validated contract.** A change either targets an existing behavior because you asked for it, or leaves that behavior exactly as it was for every caller. Fixes and removals you ask for go through: the plugin only stops the side effects you did not ask for.
+The rule behind it: **the last commit (`HEAD`) is the validated contract**, together with the work you had not committed yet when the session started. A change either targets an existing behavior because you asked for it, or leaves that behavior exactly as it was for every caller. Fixes and removals you ask for go through: the plugin only stops the side effects you did not ask for.
 
 ## What it catches
 
@@ -133,14 +133,18 @@ The rule behind it: **the last commit (`HEAD`) is the validated contract.** A ch
 |---|---|
 | Function, method or class removed or renamed while still referenced | `[BREAKING]` |
 | Signature changed incompatibly, with callers in files the agent has not touched | `[BREAKING]` |
-| Test file or test function deleted, or fewer assertions | `[BREAKING]` |
+| Test file or test function deleted, or fewer assertions | `[BREAKING]`, unless the request asks to remove something and what the test used (a route, a function it called) is gone from the code with it: then `[CHECK]` |
+| Your uncommitted work, found when the session started, discarded (`git checkout`, `git stash`, file rewritten to its committed version) | `[BREAKING]` |
 | Signature extended compatibly (new optional parameters) | `[CHECK]`: confirm the defaults keep the old behavior, unless the request names that function |
 | Body changed in a function that has usages | `[CHECK]` with the list of usages, asked again in the final sweep for callers in files the agent has neither touched nor opened |
 | Symbol renamed but the old name kept as an alias or re-export | `[CHECK]` |
-| Symbol removed together with the usages it had at `HEAD` | `[CHECK]`, asked again in the final sweep: a feature went with it |
+| Symbol removed together with the usages it had at `HEAD` | `[CHECK]`, asked again in the final sweep (a feature went with it), unless the request asks to remove something |
 | Symbol moved to another file, or removed with no reference left | `[CHECK]`: think of dynamic and external usages |
 | Signature changed incompatibly or function removed, with lines that may call it through a name built at run time (`getattr(module, f"build_{kind}")`, `"on_" + event`) | `[CHECK]` with those lines (in the `[BREAKING]` report when direct callers are also left), asked again in the final sweep unless the agent opened them |
 | Column inserted, removed or moved in a header list, while other code reads those rows by position (`row[3]`) | `[CHECK]` with those lines, asked again in the final sweep unless the agent opened or changed them |
+| Top-level constant (`SESSION_TTL = 30 * 60`) whose value changed, read by other modules | `[CHECK]` with the lines that read it, asked again in the final sweep unless the agent opened or changed them |
+| Function turned async (it now returns a promise), with callers | `[CHECK]` with the callers and their own callers, three levels up, asked again in the final sweep until every caller that must await it is changed: opening it is not enough |
+| Function turned into a generator (an iterator read once), or no longer async | `[CHECK]` with its usages, asked again in the final sweep unless the agent opened or changed them |
 
 Supported languages: Python, JavaScript, TypeScript, Go, Rust, Java, C#, Kotlin, Swift, PHP and Ruby.
 
@@ -159,15 +163,17 @@ It prints a report and exits with code `2` if a contract is broken, `0` otherwis
 ## Under the hood
 
 - **Reminder.** With the plugin, a `UserPromptSubmit` hook adds the method to every request made inside a git repository, and adds nothing anywhere else. It also keeps the session's last three requests, so findings on a function the request names (`normalize_email()`, `` `price` ``, `build_daily`) say to change it as asked rather than keep its old default.
-- **Baseline.** The baseline is `git HEAD`. Only files changed since `HEAD` are analyzed. Within a session, changes that were already there before the agent's first edit are treated as yours and are not blamed on the agent.
+- **Baseline.** The baseline is `git HEAD`. With the hooks, it is fixed at the session's first request, along with a fingerprint of each file you had changed without committing. Those files are yours: they are not blamed on the agent, and putting one back to its committed version is a breakage. A commit the agent makes keeps the baseline where it was, so its committed changes are still checked. A pull, a checkout or a commit made outside the session moves the baseline to the new `HEAD`.
 - **Analysis.**
   - Symbols are extracted with per-language patterns that skip strings and comments.
   - References are found with `git grep`, over tracked and untracked files. A reference is a call, an import, or the name written as text: a string equal to the name or ending a path (`"send"`, `"pkg.mod:send"`), or a config value (`handler: mod.send`).
   - Names built at run time: when a signature changes incompatibly or a function disappears, it looks for the start or the end of its name as a string or a template (`f"build_{kind}"`, `"build_" + kind`, `PREFIX = "build_"`).
   - Columns: a list of strings bound to a name (`HEADER`, `fieldnames`) that changes other than by appending is checked against the files that share a constant or a data file name with it, read data, and index rows by number.
-  - In test files, deleted tests and a lower assertion count are breakages.
+  - Constants: a top-level `UPPER_CASE` name whose value changed is checked against the lines that read it, imports left out.
+  - Return kind: a function that becomes `async` (Python, JavaScript, TypeScript, Rust) or a generator (`yield`, `function*`) is followed to its callers. For `async`, the callers' own callers are listed too, three levels up: each one that awaits must become async in turn.
+  - In test files, deleted tests and a lower assertion count are breakages. A test deleted on a request to remove something (remove, delete, drop, retire) is not, when a string or a function it used is gone from the rest of the code too: it went with the feature it checked.
 - **Repeats.** Each finding is reported once per session. If the agent fixes it and breaks it again, it is reported again.
-- **Final sweep.** The Stop hook sends the agent back at most once per state of the code, and it respects `stop_hook_active`. It skips callers the agent already opened (a `Read`, or a file named in a shell command such as `cat` or `sed`) or changed: a `grep` that only lists usages does not count.
+- **Final sweep.** The Stop hook sends the agent back at most once per state of the code, and it respects `stop_hook_active`. It skips callers the agent already opened (a `Read`, a file named in a shell command such as `cat` or `sed`, or matched by a pattern such a command reads, like `cat src/*.py` or `cat src/{a,b}.py`) or changed: a `grep` that only lists usages does not count.
 - **Speed.** A hook run takes about 0.1 s on a typical edit. Fixed caps (40 files, 20 reference lookups per run) keep it far below its 15 s timeout.
 - **Failure handling.** It fails open: if the sentinel crashes, the agent carries on.
 
@@ -178,6 +184,8 @@ The sentinel is a safety net, not a proof.
 - **Static only.** It uses regular expressions and `git grep`: no AST, no types, no execution. A change in what a function *does* is reported as `[CHECK]` with its usages, never proven safe or unsafe.
 - **Invisible usages.** It sees a name written in config or in a string (dispatch tables, entry points), and the start or end of a name built at run time (`"send_" + kind`). It does not see a name assembled from other pieces, nor external consumers of a public API. The report says so when a symbol disappears.
 - **Columns.** Only a header written as a list of strings is followed, and only to code that indexes rows by number in files sharing a constant or a file name with it.
+- **Constants and return kinds.** Only top-level constants with an `UPPER_CASE` name are followed, and a removed constant is not. A caller that handles a promise with `.then()` is still asked about once.
+- **Uncommitted work.** Only fingerprints are kept, never a copy. When the agent edits a file you had already changed, the file is compared with `HEAD`, so your own changes in it can be reported too. Your work, once discarded, cannot be restored by the sentinel.
 - **Common names.** For names such as `render`, `get` or `init`, it skips the reference search instead of flooding you with false matches.
 - **New files.** A new file has no contract until it is committed.
 - **Requirements.** It needs `git` and Python 3.8+ available as `python3`. Windows is untested.
@@ -186,13 +194,13 @@ The sentinel is a safety net, not a proof.
 ## Security and privacy
 
 - **Local only.** Everything runs on your machine: no network calls, no telemetry, and it never runs your tests, builds or linters.
-- **Git.** It runs read-only commands only: `rev-parse`, `diff-index`, `ls-tree`, `cat-file`, `grep` and `config`. Submodules are ignored. `fsmonitor` and every filter driver are switched off for these calls, so a repository's own `.git/config` cannot make the sentinel run a command. A repository whose filter driver has `=` in its name, which cannot be switched off that way, is not analyzed at all.
+- **Git.** It runs read-only commands only: `rev-parse`, `diff-index`, `ls-tree`, `cat-file`, `grep`, `merge-base` and `config`. Submodules are ignored. `fsmonitor` and every filter driver are switched off for these calls, so a repository's own `.git/config` cannot make the sentinel run a command. A repository whose filter driver has `=` in its name, which cannot be switched off that way, is not analyzed at all.
 - **Files.** It only reads regular files inside the repository, up to 1 MB each. A FIFO, a device or a symlink leading out of the repository cannot stall it or make it read elsewhere.
 - **State.** Per-session state lives in a private, per-user temporary directory. It holds file hashes and finding identifiers, never your code.
 
 ## Validation
 
-- **Unit tests.** 92 tests, using the standard library only:
+- **Unit tests.** 115 tests, using the standard library only:
 
   ```bash
   python3 -m unittest discover -s tests -v

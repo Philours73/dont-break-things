@@ -1,6 +1,6 @@
 {
   "name": "dont-break-things",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Zero-regression guardrails for coding agents: plan changes around what already works, and catch broken contracts while the agent edits.",
   "license": "MIT",
   "keywords": [
