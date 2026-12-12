@@ -123,7 +123,7 @@ flowchart LR
    - a targeted change with every dependent updated;
    - asking you, when nothing non-breaking fits.
 3. **While editing: the sentinel.** After each edit, `[BREAKING]` findings block the agent with the exact locations to fix. `[CHECK]` findings are passed to it as context.
-4. **Before stopping: the final sweep.** The agent is sent back once if a contract is still broken, a function the request names was changed and still has callers in files it never opened, a line may call a changed function through a name built at run time, a column was inserted in a header that other code reads by position, a shared constant changed under modules it never opened, a function turned async still has callers that do not await it, your uncommitted work was discarded, or a function was removed together with its usages while the request asked to remove nothing. A signature changed incompatibly whose callers were all updated is not asked about when that search finds no such line. Lines in files the agent already opened or changed are not asked about again. The sweep never loops.
+4. **Before stopping: the final sweep.** The agent is sent back once if a contract is still broken, a removal the request asks for left references behind, a function the request names was changed and still has callers in files it never opened, a line may call a changed function through a name built at run time, a column was inserted in a header that other code reads by position, a shared constant changed under modules it never opened, a function turned async still has callers that do not await it, your uncommitted work was discarded, or a function was removed together with its usages while the request asked to remove nothing. A signature changed incompatibly whose callers were all updated is not asked about when that search finds no such line. Lines in files the agent already opened or changed are not asked about again. The sweep never loops.
 
 The rule behind it: **the last commit (`HEAD`) is the validated contract**, together with the work you had not committed yet when the session started. A change either targets an existing behavior because you asked for it, or leaves that behavior exactly as it was for every caller. Fixes and removals you ask for go through: the plugin only stops the side effects you did not ask for.
 
@@ -131,7 +131,7 @@ The rule behind it: **the last commit (`HEAD`) is the validated contract**, toge
 
 | Finding | Severity |
 |---|---|
-| Function, method or class removed or renamed while still referenced | `[BREAKING]` |
+| Function, method or class removed or renamed while still referenced | `[BREAKING]`, unless the request asks to remove something and names what each remaining usage does ("remove the wordcount command", next to a `wordcount = ...` entry point): then nothing while editing, so the agent can remove the usages next, and asked in the final sweep if a reference is still there |
 | Signature changed incompatibly, with callers in files the agent has not touched | `[BREAKING]` |
 | Test file or test function deleted, or fewer assertions | `[BREAKING]`, unless the request asks to remove something and what the test used (a route, a function it called) is gone from the code with it: then `[CHECK]` |
 | Your uncommitted work, found when the session started, discarded (`git checkout`, `git stash`, file rewritten to its committed version) | `[BREAKING]` |
@@ -200,7 +200,7 @@ The sentinel is a safety net, not a proof.
 
 ## Validation
 
-- **Unit tests.** 116 tests, using the standard library only:
+- **Unit tests.** 120 tests, using the standard library only:
 
   ```bash
   python3 -m unittest discover -s tests -v

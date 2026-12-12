@@ -367,6 +367,20 @@ class TestAnalyze(Base):
         self.assertIn("still referenced", text)
         self.assertIn("app.py:", text)
 
+    def test_removed_symbol_still_referenced_on_a_removal_request_is_a_check(self):
+        self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")
+        found = self.r.analyze(contracts_only=True, asked="Remove the discount feature")
+        self.assertEqual(len(found), 1, self.texts(found))
+        self.assertFalse(found[0]["hard"])
+        self.assertTrue(found[0].get("stop"), "the final sweep still asks if a reference is left")
+        self.assertIn("still referenced", found[0]["text"])
+
+    def test_removal_request_that_does_not_name_the_usage_still_blocks(self):
+        self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")
+        found = self.r.analyze(contracts_only=True, asked="shop.py has piled up helpers we no longer use. Delete the dead ones.")
+        self.assertEqual(len(found), 1, self.texts(found))
+        self.assertTrue(found[0]["hard"], "a helper still in use, named nowhere in the request, is blocked")
+
     def test_renamed_symbol_still_referenced_is_breaking(self):
         self.r.replace("shop.py", "def discount(", "def apply_discount(")
         self.assertIn("removed or renamed but still referenced", self.one(True))
@@ -950,6 +964,26 @@ class TestHooks(Base):
         out = sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         self.assertIn("removed together with", out["hookSpecificOutput"]["additionalContext"], "told while editing")
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")), "not asked again at the end")
+
+    def test_requested_removal_is_not_blocked_mid_way(self):
+        self.ask("s1", "Remove the discount feature, we no longer offer it")
+        self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")
+        out = sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        self.assertNotIn("decision", out or {}, "the agent removes the function first, then its usages")
+        self.assertNotIn("still referenced", str(out), "silent mid-way: a note only cost a confirmation search")
+        self.r.write({"app.py": 'from shop import price\n\nprint(price(1, "EUR"))\n'})
+        sentinel.hook_post(self.claude_edit("s1", "app.py"))
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")), "removal finished: nothing to ask")
+
+    def test_requested_removal_left_half_done_is_asked_at_the_end(self):
+        self.ask("s1", "Remove the discount feature, we no longer offer it")
+        self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")
+        sentinel.hook_post(self.claude_edit("s1", "shop.py"))
+        sentinel.hook_post(self.read("s1", "app.py"))  # opening the file that still uses it is not enough
+        out = sentinel.hook_stop(self.stop("s1"))
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("still referenced", out["reason"])
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")), "asked once")
 
     def read(self, sid, rel):
         return {"session_id": sid, "cwd": self.r.root, "tool_name": "Read",

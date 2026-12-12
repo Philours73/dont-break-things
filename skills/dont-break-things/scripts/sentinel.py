@@ -31,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 # ponytail: fixed caps keep a hook run under its timeout; raise them for very large monorepos
 MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 20, 1_000_000, 5
@@ -705,7 +705,29 @@ def _named(name, asked):
                            or any(h.group(0).startswith("`") or h.group(1) for h in hits))
 
 
-def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None):
+CODE_WORDS = {"from", "import", "export", "require", "const", "return", "print", "self", "this", "true", "false",
+              "none", "null"}
+
+
+def _told(root, path, uses, asked):
+    """True if the request names what every leftover usage does: a word of the usage line, other than the module's
+    own name or a code word (drop-command: "wordcount" is in the request and in the entry point line)."""
+    # ponytail: one word match per line; a line that also uses something else the request names passes too
+    words = {w.lower() for w in re.findall(r"[A-Za-z]\w{3,}", asked or "")}
+    words -= CODE_WORDS | {os.path.splitext(os.path.basename(path))[0].lower()}
+    for u in uses:
+        p, ln = u.rsplit(":", 1)
+        try:
+            with open(os.path.join(root or ".", p), errors="replace") as fh:
+                line = fh.read().splitlines()[int(ln) - 1]
+        except (OSError, IndexError, ValueError):
+            return False
+        if not words & {w.lower() for w in re.findall(r"\w+", line)}:
+            return False
+    return True
+
+
+def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None, root=None):
     searched, dyn = dyn is not None, dyn or []  # None: the run-time name search did not run (lookup cap)
 
     def f(hard, msg):
@@ -726,8 +748,15 @@ def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None):
         if defs:
             return f(False, f"moved or redefined ({_locs(defs)}); check imports and callers: {_locs(uses) or 'none'}")
         if uses:
-            return f(True, f"removed or renamed but still referenced {len(uses)}x: {_locs(uses)}. Still in use, so not "
-                           f"dead code: keep it or an alias, unless the request asks to remove what these usages do")
+            msg = (f"removed or renamed but still referenced {len(uses)}x: {_locs(uses)}. Still in use, so not "
+                   f"dead code: keep it or an alias, unless the request asks to remove what these usages do")
+            if not REMOVE_RX.search(asked or "") or not _told(root, path, uses, asked):
+                return f(True, msg)  # "delete the dead ones" names none of them: a helper still in use is blocked
+            # a removal the request names is done in steps (the function, then its entry point): a block or even a
+            # note mid-way only cost a confirmation search (bench: drop-command). Silent, asked once at the end if left.
+            found = f(False, msg)
+            found["stop"] = found["quiet"] = True
+            return found
         if gone:  # its usages went with it: a feature was removed, the final sweep asks about it once
             found = f(False, f"removed together with {len(gone)} usage(s) it had at HEAD: {_locs(gone)}. "
                              f"Fine if the request asks to remove what they did; otherwise restore it")
@@ -924,7 +953,7 @@ def analyze(root, paths, changed_set, contracts_only=False, asked="", base=None)
                 lookups += 1
                 known = set(refs[0]) | set(refs[1])
                 dyn = [d for d in _dynamic(root, name) if d not in known]
-            found = [_judge(path, o, n, kind, refs, changed_set, gone, asked, dyn)]
+            found = [_judge(path, o, n, kind, refs, changed_set, gone, asked, dyn, root)]
             if n is not None and o["kind"] == "func" and not isinstance(refs, str) and refs[1]:
                 turned, used = _turned(root, path, o, n, refs[1], changed_set, MAX_LOOKUPS - lookups)
                 lookups += used
@@ -1122,7 +1151,8 @@ def _post_root(root, p, edited, hard, soft, cmd=""):
     for f in found:
         if f["key"] not in st["seen"]:
             st["seen"].append(f["key"])
-            (hard if f["hard"] else soft).append(f["text"])
+            if not f.get("quiet"):  # quiet: left to the final sweep
+                (hard if f["hard"] else soft).append(f["text"])
     _state(p, st)
     return base
 
