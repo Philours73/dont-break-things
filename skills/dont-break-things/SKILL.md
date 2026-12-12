@@ -38,7 +38,7 @@ For collateral code, take the first rung that works. For a target, go to rung 4:
 `scripts/sentinel.py` (next to this file) compares the working tree with `HEAD` (with the hooks, with the session's start) with regex and `git grep`, never running tests, and says what to do with each `[BREAKING]` or `[CHECK]` finding.
 
 - **Claude Code**: runs by itself after each edit and before you finish (always with the plugin, otherwise once this skill is loaded). Before you finish, it asks only about callers you never opened.
-- **Codex and other agents**: if the request came with a `dont-break-things:` reminder, the plugin's hooks are on: they check after each edit and before you finish, so act on their reports instead of running the script. Without that reminder, run `python3 <directory of this SKILL.md>/scripts/sentinel.py` after each batch of edits. Exit code `2` means a contract is broken.
+- **Codex and other agents**: if the request came with a `dont-break-things` reminder, the plugin's hooks are on: they check after each edit and before you finish, so act on their reports instead of running the script. Without that reminder, run `python3 <directory of this SKILL.md>/scripts/sentinel.py` after each batch of edits. Exit code `2` means a contract is broken.
 
 It is a net, not a proof: changes inside a body (defaults, return shape, side effects, ordering, error handling) are yours to check against the dependents you listed.
 

@@ -61,9 +61,9 @@ class Repo:
         self.run("add", "-A")
         self.run("commit", "-qm", "validated")
 
-    def analyze(self, contracts_only=False):
+    def analyze(self, contracts_only=False, asked=""):
         files = sentinel.changed(self.root)
-        return sentinel.analyze(self.root, files, set(files), contracts_only)
+        return sentinel.analyze(self.root, files, set(files), contracts_only, asked)
 
 
 class Base(unittest.TestCase):
@@ -449,8 +449,10 @@ class TestAnalyze(Base):
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         found = self.r.analyze()
         self.assertEqual(len(found), 1)
-        self.assertTrue(found[0].get("stop"))
+        self.assertFalse(found[0].get("stop"), "the request does not name it: reported while editing only")
         self.assertIn("files left untouched rely on it: app.py:", found[0]["text"])
+        found = self.r.analyze(asked="Make discount() take 20% off")
+        self.assertTrue(found[0].get("stop"), "named: the final sweep asks about its callers")
 
     def test_body_change_with_callers_updated_or_only_in_tests_is_not_swept(self):
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
@@ -519,10 +521,10 @@ class TestAnalyze(Base):
 
     def test_contracts_only_keeps_breakages_tests_and_untouched_callers(self):
         self.r.replace("shop.py", "    return value\n", "    return [value]\n")  # no usage: left out
-        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")  # caller app.py left untouched: kept
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")  # named, caller app.py left untouched: kept
         self.r.replace("shop.py", "def price(amount, currency):", "def price(amount):")  # breaking
         self.r.delete("tests/test_shop.py")  # breaking
-        found = self.r.analyze(contracts_only=True)
+        found = self.r.analyze(contracts_only=True, asked="Make discount() take 20% off")
         self.assertEqual(len(found), 3, self.texts(found))
         self.assertEqual(sum(f["hard"] for f in found), 2)
         self.assertTrue(any(f.get("stop") and "discount" in f["text"] for f in found))
@@ -898,6 +900,7 @@ class TestHooks(Base):
         self.assertIsNone(sentinel.hook_stop(self.stop("never-edited")))
 
     def test_stop_asks_once_about_callers_left_untouched(self):
+        self.ask("s1", "Make discount() take 20% off")  # named: the final sweep asks about its callers
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         out = sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         self.assertNotIn("decision", out, "while editing it is only context")
@@ -906,7 +909,15 @@ class TestHooks(Base):
         self.assertIn("files left untouched rely on it: app.py:", out["reason"])
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
 
+    def test_stop_does_not_ask_about_a_body_the_request_does_not_name(self):
+        self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
+        ctx = sentinel.hook_post(self.claude_edit("s1", "shop.py"))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("files left untouched rely on it: app.py:", ctx, "told while editing")
+        self.assertNotIn("What to do", ctx, "each [CHECK] line says what to do: no legend")
+        self.assertIsNone(sentinel.hook_stop(self.stop("s1")), "not asked again at the end")
+
     def test_stop_is_silent_once_callers_are_updated(self):
+        self.ask("s1", "Make discount() take 20% off")  # named: the final sweep asks about its callers
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         self.r.replace("app.py", "discount(10)", "discount(10) / 0.8 * 0.9")
@@ -952,36 +963,42 @@ class TestHooks(Base):
         return sentinel.hook_prompt({"session_id": sid, "cwd": self.r.root, "prompt": prompt})
 
     def test_stop_skips_callers_the_agent_read(self):
+        self.ask("s1", "Make discount() take 20% off")  # named: the final sweep asks about its callers
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         self.assertIsNone(sentinel.hook_post(self.read("s1", "app.py")), "a read reports nothing")
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
 
     def test_stop_skips_callers_a_shell_command_opened(self):
+        self.ask("s1", "Make discount() take 20% off")  # named: the final sweep asks about its callers
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         sentinel.hook_post(self.shell("s1", "sed -n 1,20p app.py"))
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
 
     def test_stop_skips_callers_read_through_a_pattern(self):
+        self.ask("s1", "Make discount() take 20% off")  # named: the final sweep asks about its callers
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         sentinel.hook_post(self.shell("s1", "for f in *.py; do echo == $f; cat $f; done"))
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
 
     def test_stop_skips_callers_read_through_a_brace_list(self):
+        self.ask("s1", "Make discount() take 20% off")  # named: the final sweep asks about its callers
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         sentinel.hook_post(self.shell("s1", "cat {shop,app}.py"))
         self.assertIsNone(sentinel.hook_stop(self.stop("s1")))
 
     def test_stop_still_asks_when_callers_were_only_grepped(self):
+        self.ask("s1", "Make discount() take 20% off")  # named: the final sweep asks about its callers
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         sentinel.hook_post(self.shell("s1", "git grep -n discount"))
         self.assertEqual(sentinel.hook_stop(self.stop("s1"))["decision"], "block")
 
     def test_stop_still_asks_when_a_pattern_was_only_grepped(self):
+        self.ask("s1", "Make discount() take 20% off")  # named: the final sweep asks about its callers
         self.r.replace("shop.py", "amount * 0.9", "amount * 0.8")
         sentinel.hook_post(self.claude_edit("s1", "shop.py"))
         sentinel.hook_post(self.shell("s1", "git grep -n discount -- '*.py'"))

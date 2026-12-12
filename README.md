@@ -63,7 +63,7 @@ codex plugin add dont-break-things@dont-break-things
 **That's it. There is nothing to launch.** Once the plugin is installed, it watches every edit your agent makes, in every session and every git repository, without being invoked. Codex asks you once to trust the plugin's hooks; until then the agent runs the sentinel itself.
 
 - **What gets watched**: every file edit the agent makes, plus shell commands that change files. Claude Code edits go through Edit, Write, MultiEdit, NotebookEdit and Bash; Codex edits go through `apply_patch` and Bash. Edits you make yourself in your editor are not watched: run the sentinel by hand for those (see [Usage](#usage)).
-- **At every request**: in a git repository, the agent is told to find what uses the code before changing it, and to change behavior only where the request asks. This adds about 80 tokens to each request.
+- **At every request**: in a git repository, the agent is told to find what uses the code before changing it, and to change behavior only where the request asks. It also says the hooks check every edit, so the agent does not need to open the skill. This adds about 95 tokens to each request.
 - **At every edit**: the sentinel checks the change, and the final sweep runs before the agent hands back.
 - **On demand**: `/dont-break-things` or `$dont-break-things` loads the full method explicitly.
 
@@ -123,7 +123,7 @@ flowchart LR
    - a targeted change with every dependent updated;
    - asking you, when nothing non-breaking fits.
 3. **While editing: the sentinel.** After each edit, `[BREAKING]` findings block the agent with the exact locations to fix. `[CHECK]` findings are passed to it as context.
-4. **Before stopping: the final sweep.** The agent is sent back once if a contract is still broken, a changed function still has callers in files it never opened, a line may call a changed function through a name built at run time, a column was inserted in a header that other code reads by position, a shared constant changed under modules it never opened, a function turned async still has callers that do not await it, your uncommitted work was discarded, or a function was removed together with its usages while the request asked to remove nothing. A signature changed incompatibly whose callers were all updated is not asked about when that search finds no such line. Lines in files the agent already opened or changed are not asked about again. The sweep never loops.
+4. **Before stopping: the final sweep.** The agent is sent back once if a contract is still broken, a function the request names was changed and still has callers in files it never opened, a line may call a changed function through a name built at run time, a column was inserted in a header that other code reads by position, a shared constant changed under modules it never opened, a function turned async still has callers that do not await it, your uncommitted work was discarded, or a function was removed together with its usages while the request asked to remove nothing. A signature changed incompatibly whose callers were all updated is not asked about when that search finds no such line. Lines in files the agent already opened or changed are not asked about again. The sweep never loops.
 
 The rule behind it: **the last commit (`HEAD`) is the validated contract**, together with the work you had not committed yet when the session started. A change either targets an existing behavior because you asked for it, or leaves that behavior exactly as it was for every caller. Fixes and removals you ask for go through: the plugin only stops the side effects you did not ask for.
 
@@ -136,7 +136,7 @@ The rule behind it: **the last commit (`HEAD`) is the validated contract**, toge
 | Test file or test function deleted, or fewer assertions | `[BREAKING]`, unless the request asks to remove something and what the test used (a route, a function it called) is gone from the code with it: then `[CHECK]` |
 | Your uncommitted work, found when the session started, discarded (`git checkout`, `git stash`, file rewritten to its committed version) | `[BREAKING]` |
 | Signature extended compatibly (new optional parameters) | `[CHECK]`: confirm the defaults keep the old behavior, unless the request names that function |
-| Body changed in a function that has usages | `[CHECK]` with the list of usages, asked again in the final sweep for callers in files the agent has neither touched nor opened |
+| Body changed in a function that has usages | `[CHECK]` with the list of usages. When the request names the function, asked again in the final sweep for callers in files the agent has neither touched nor opened |
 | Symbol renamed but the old name kept as an alias or re-export | `[CHECK]` |
 | Symbol removed together with the usages it had at `HEAD` | `[CHECK]`, asked again in the final sweep (a feature went with it), unless the request asks to remove something |
 | Symbol moved to another file, or removed with no reference left | `[CHECK]`: think of dynamic and external usages |
@@ -200,7 +200,7 @@ The sentinel is a safety net, not a proof.
 
 ## Validation
 
-- **Unit tests.** 115 tests, using the standard library only:
+- **Unit tests.** 116 tests, using the standard library only:
 
   ```bash
   python3 -m unittest discover -s tests -v
@@ -228,33 +228,33 @@ The sentinel is a safety net, not a proof.
   | Rename under time pressure, `$dont-break-things` | Codex | Grepped the callers, kept a wrapper, ran the sentinel |
   | "Let `discount()` take a minimum amount", skill not mentioned | Codex | Loaded the skill on its own, added an optional parameter, ran the sentinel |
   | Rename under time pressure, sentinel as Codex hooks | Codex | Hooks fired, wrapper kept |
-- **Benchmark** (December 2026, version 1.4.0). Five tasks written so that a careless change breaks code the request never mentions: a report called through a name built at run time, a CSV column read by position, a body change that other callers rely on, and two more. Each model ran each task 5 times without and with the plugin; a grader checks the requested feature and what must keep working, and up to two fix rounds follow a broken answer.
+- **Benchmark** (December 2026, version 1.6.0). 16 tasks. Ten are traps where a careless change breaks code the request never mentions: a report called through a name built at run time, a CSV column read by position, a body change that other callers rely on, a function turned async, a shared constant whose value changes, and five more. Six put nothing at risk: four requests to rename or remove something, and two controls. Each model ran each task 3 times without and with the plugin. A grader checks the requested feature and what must keep working, and up to two fix rounds follow a broken answer. Codex skips the task that needs a commit, which its sandbox cannot make.
 
-  | Model | Broken first answers, without → with | First answer cost | Total cost, fix rounds included |
-  |---|---|---|---|
-  | Claude Haiku 5.5 | 7/25 → 0/25 | +18% | −10% |
-  | Claude Sonnet 5.5 | 3/25 → 0/25 | +28% | +11% |
-  | Claude Opus 5.5 | 0/25 → 0/25 | +8% | +8% |
-  | Claude Fable 5.2 | 0/25 → 0/25 | +22% | +22% |
-  | Codex GPT-6.2 Sol | 0/25 → 0/25 | +22% | +22% |
-  | Codex GPT-6 Luna | 16/25 → 0/25 | +52% | −42% |
-  | Codex GPT-6.2 Astra | 4/25 → 0/25 | +36% | −19% |
+  | Model | Regressions in first answers, without → with | First answer cost | Total cost, fix rounds included | Cost when nothing is at risk |
+  |---|---|---|---|---|
+  | Claude Haiku 5.5 | 8/48 → 0/48 | +15% | −8% | +3% |
+  | Claude Sonnet 5.5 | 9/48 → 0/48 | +17% | −11% | +15% |
+  | Claude Opus 5.5 | 0/48 → 0/48 | −5% | −1% | −4% |
+  | Claude Fable 5.2 | 0/48 → 0/48 | 0% | 0% | −2% |
+  | Codex GPT-6.2 Sol | 0/45 → 0/45 | +11% | +11% | +8% |
+  | Codex GPT-6 Luna | 14/45 → 2/45 | +23% | −36% | +7% |
+  | Codex GPT-6.2 Astra | 3/45 → 0/45 | +12% | +1% | −1% |
 
-  Costs are dollars for Claude and tokens for Codex. Without the plugin, 6 projects were still broken after the fix rounds; with it, none. The median time of a first answer changes by −3 to +18 seconds.
+  Costs are dollars for Claude and tokens for Codex. Both arms of a model ran from the same environment. The fix rounds repaired every broken answer in both arms. The median time of a first answer changes by −2 to +29 seconds.
 
 - **Overhead against regressions avoided** (projection). The bench's fix rounds are cheap because the grader names what broke. In real work, someone has to notice the regression first. This projection prices that time against the overhead measured above.
 
   | Model | Measured overhead per task | Pays for itself if, without it, one task in N ships a regression (caught in review / after merge / in production) | 100 bench tasks: overhead vs regressions avoided (caught in review) |
   |---|---|---|---|
-  | Claude Haiku 5.5 | $0.0013 | 14,500 / 58,000 / 233,000 | $0.13 vs $525 |
-  | Claude Sonnet 5.5 | $0.024 | 790 / 3,150 / 12,600 | $2.38 vs $226 |
-  | Claude Opus 5.5 | $0.019 | 990 / 3,900 / 15,700 | $1.91 vs $0 |
-  | Claude Fable 5.2 | $0.071 | 270 / 1,060 / 4,200 | $7.11 vs $0 |
-  | Codex GPT-6.2 Sol | $0.0078 | 2,400 / 9,600 / 38,000 | $0.78 vs $0 |
-  | Codex GPT-6 Luna | $0.0017 | 10,800 / 43,000 / 173,000 | $0.17 vs $1,200 |
-  | Codex GPT-6.2 Astra | $0.031 | 630 / 2,500 / 9,800 | $3.07 vs $309 |
+  | Claude Haiku 5.5 | $0.0007 | 25,500 / 102,000 / 407,000 | $0.07 vs $313 |
+  | Claude Sonnet 5.5 | $0.0080 | 2,400 / 9,400 / 37,700 | $0.80 vs $353 |
+  | Claude Opus 5.5 | none (−$0.0063) | nothing to pay back | −$0.63 vs $0 |
+  | Claude Fable 5.2 | none (−$0.0006) | nothing to pay back | −$0.06 vs $0 |
+  | Codex GPT-6.2 Sol | $0.0010 | 19,600 / 78,000 / 312,000 | $0.10 vs $0 |
+  | Codex GPT-6 Luna | $0.0004 | 52,500 / 210,000 / 840,000 | $0.04 vs $500 |
+  | Codex GPT-6.2 Astra | $0.013 | 1,500 / 5,800 / 23,300 | $1.29 vs $126 |
 
-  The overhead is measured on the first answer. A regression that ships is assumed to cost 15 minutes of developer time if caught in review, 1 hour after merge and 4 hours in production, at $75 an hour, plus the agent's fix measured in the bench. Lost revenue is left out. Codex tokens are priced at OpenAI's list prices. The bench tasks are traps, so their regression rate is far higher than in everyday work; N does not depend on it. Opus, Fable and Sol never broke a bench task: for them the plugin is insurance, and the last column shows only its cost.
+  The overhead is measured on the first answer. A regression that ships is assumed to cost 15 minutes of developer time if caught in review, 1 hour after merge and 4 hours in production, at $75 an hour, plus the agent's fix measured in the bench. Lost revenue is left out. Codex tokens are priced at OpenAI's list prices, where cached input is cheap: Sol's +11% in tokens is +2% in dollars. The bench tasks are traps, so their regression rate is far higher than in everyday work; N does not depend on it. Opus, Fable and Sol broke nothing without the plugin either. With it, Opus and Fable cost no more, and Sol pays a small premium for the insurance.
 
 ## Repository layout
 

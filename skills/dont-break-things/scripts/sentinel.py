@@ -31,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 # ponytail: fixed caps keep a hook run under its timeout; raise them for very large monorepos
 MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 20, 1_000_000, 5
@@ -773,8 +773,9 @@ def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None):
     if not uses:
         return None
     untouched = [u for u in uses if u.rsplit(":", 1)[0] not in changed_set and not TEST_RX.search(u.rsplit(":", 1)[0])]
-    if untouched:  # the final sweep asks about these once, unless the agent opened them: a collateral change
-        if _named(o["name"], asked):
+    if untouched:
+        named = _named(o["name"], asked)
+        if named:
             msg = (f"body changed as the request asks; {len(untouched)} usage(s) in files left untouched rely on it: "
                    f"{_locs(untouched)}. Check each still works with the new behavior; give the old one back only "
                    f"where it is needed")
@@ -783,7 +784,10 @@ def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None):
                    f"Each keeps its old behavior unless the request asks to change it there (it names that place, "
                    f"or asks to fix this function itself)")
         found = f(False, msg)
-        found["stop"] = True
+        # the final sweep asks once, unless the agent opened them, only when the request names the function: then the
+        # change is wanted and spreads to every caller. Otherwise the report while editing is enough (bench: 17 such
+        # push-backs, none followed by an edit; the named kind fixed real regressions)
+        found["stop"] = named
         found["files"] = sorted({u.rsplit(":", 1)[0] for u in untouched})
         return found
     return f(False, f"body changed; confirm what {len(uses)} usage(s) expect: {_locs(uses)}")
@@ -936,12 +940,11 @@ def analyze(root, paths, changed_set, contracts_only=False, asked="", base=None)
 
 # --- outputs -----------------------------------------------------------------
 
+# ponytail: only for [BREAKING]; every [CHECK] says what to do in its own line, and each line costs tokens on every later call
 GUIDE = ("What to do: [BREAKING] = a validated contract is broken. If the request "
          "does not explicitly target it, restore it (optional parameter with the old default, alias for the old "
          "name, adapter). If it does, update every listed reference after checking it wants the new behavior; delete a usage only "
-         "when the request asks to remove what it does. "
-         "[CHECK] = each listed usage keeps its old behavior unless the request asks to change it there "
-         "(it names that place, or asks to fix that function itself).")
+         "when the request asks to remove what it does.")
 
 
 def report(items, final=False, base=None):
@@ -949,7 +952,7 @@ def report(items, final=False, base=None):
     if base and base["head"] and base["rev"] != base["head"]:  # the agent committed: its commits are still checked
         where = f"the session start (commit {base['rev'][:7]})"
     head = f"dont-break-things | baseline: {where}" + (" | final sweep, still unresolved:" if final else ":")
-    return "\n".join([head, *items, GUIDE])
+    return "\n".join([head, *items, *([GUIDE] if any(i.startswith("[BREAKING]") for i in items) else [])])
 
 
 def _path(root, sid):
@@ -1173,7 +1176,9 @@ def hook_stop(data):
 
 
 # ponytail: kept short, it rides along with every request; the method in full lives in the skill
-PROMPT = ("dont-break-things: before changing or removing existing code, find what uses it (git grep); "
+# Skip the skill: agents that opened it spent 1-3 extra tool calls on it, each re-reading the whole context
+PROMPT = ("dont-break-things (its hooks check each edit; this is its skill in short, no need to open it): "
+          "before changing or removing existing code, find what uses it (git grep); "
           "new code needs no search. Change behavior only where the request asks: a function it names is "
           "changed itself, and usages that need the old behavior get it back. Elsewhere, add code rather than "
           "change shared code. If you can't, ask first.")
