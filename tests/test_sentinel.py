@@ -302,6 +302,28 @@ class TestExtraction(Base):
         src = "def f(\n    a,\n    b=1,\n):\n    return a\n"
         self.assertEqual(sentinel.extract(src, "m.py")["f"]["sig"], "a,b=1")
 
+    def test_python_body_compared_by_structure(self):
+        src = "def total(xs):\n    s = 0\n    for x in xs:\n        s += x\n    return s\n"
+        moved = src.replace("    return s", "        return s")  # into the loop: returns after the first item
+        spaced = "def total(xs):\n    s=0\n    for x in xs:  # sum\n        s+=x\n\n    return s\n"
+        body = lambda t: sentinel.extract(t, "m.py")["total"]["body"]
+        self.assertNotEqual(body(src), body(moved), "a statement moved into a loop changes what the body does")
+        self.assertEqual(body(src), body(spaced), "spacing, comments and blank lines do not")
+
+    def test_spacing_outside_strings_is_not_a_body_change(self):
+        body = lambda t: sentinel.extract(t, "m.js")["price"]["body"]
+        src = 'function price(a, b) {\n  return fmt(a, b) + " EUR";\n}\n'
+        self.assertEqual(body(src), body('function price(a,b){\n  return fmt( a,b )+" EUR";\n}\n'))
+        self.assertNotEqual(body(src), body('function price(a, b) {\n  return fmt(a, b) + "EUR";\n}\n'),
+                            "spaces inside a string are content")
+        self.assertNotEqual(body(src), body('function price(a, b) {\n  return\n  fmt(a, b) + " EUR";\n}\n'),
+                            "line breaks still count")
+
+    def test_ruby_keeps_its_spaces(self):
+        body = lambda t: sentinel.extract(t, "m.rb")["total"]["body"]
+        self.assertNotEqual(body("def total(x)\n  foo -1\nend\n"), body("def total(x)\n  foo - 1\nend\n"),
+                            "in Ruby, foo -1 calls foo with -1")
+
 
 class TestCompatibility(unittest.TestCase):
     def test_compatible(self):
@@ -360,6 +382,19 @@ class TestAnalyze(Base):
 
     def test_clean_tree_reports_nothing(self):
         self.assertEqual(self.r.analyze(), [])
+
+    def test_search_stops_at_the_time_budget(self):
+        self.r.replace("shop.py", "return amount * 0.9", "return amount * 0.8")
+        with mock.patch.object(sentinel, "LOOKUP_SECONDS", 0):
+            self.assertIn(sentinel.BUDGET, self.one(False))
+
+    def test_unsearched_definitions_share_one_line(self):
+        over = [f"[CHECK] m{k % 3}.py > f{k} (line {k}) - body changed; {sentinel.BUDGET}, usages not searched: "
+                f"check whatever exposes or calls it" for k in range(30)]
+        text = sentinel.report(over + ["[CHECK] a.py > g (line 1) - body changed"])
+        self.assertEqual(len(text.splitlines()), 3, text)
+        self.assertIn("30 more changed definitions", text)
+        self.assertIn("m0.py (10)", text)
 
     def test_removed_symbol_still_referenced_is_breaking(self):
         self.r.replace("shop.py", "def discount(amount):\n    return amount * 0.9\n", "")

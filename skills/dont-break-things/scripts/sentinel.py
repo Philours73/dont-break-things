@@ -18,6 +18,7 @@ linters, type-checkers or builds.
                          the uncommitted work)
   sentinel.py --version
 """
+import ast
 import builtins
 import contextlib
 import glob
@@ -30,11 +31,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 
-# ponytail: fixed caps keep a hook run under its timeout; raise them for very large monorepos
-MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 20, 1_000_000, 5
+# ponytail: caps and a time budget keep a hook run under its 15 s timeout; raise them for very large monorepos
+MAX_FILES, MAX_LOOKUPS, MAX_BYTES, SHOW = 40, 200, 1_000_000, 5
+LOOKUP_SECONDS, HELPER_LOOKUPS = 4, 20  # usage searches of one analysis stop after 4 s; one helper spends at most 20
+BUDGET = "search budget reached"
 
 KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "function", "new", "else", "do",
             "try", "with", "when", "match", "throw", "using", "lock", "foreach", "synchronized",
@@ -318,6 +323,28 @@ def _norm(s):
     return re.sub(r"\s+", "", s).rstrip(",")
 
 
+def _squeeze(line, ext):
+    """A line without the spaces next to a symbol, strings left as they are: `f( a,b )` reads as `f(a,b)`."""
+    # ponytail: `a - -b` and `a--b` read alike; formatters never swap them
+    def tidy(seg):
+        return re.sub(r"\s+", " ", re.sub(r"\s*([^\w\s])\s*", r"\1", seg))
+    out, last = [], 0
+    for m in (RS_RX if ext == ".rs" else STR_RX).finditer(line):
+        out += [tidy(line[last:m.start()]), m.group(0)]
+        last = m.end()
+    return "".join(out + [tidy(line[last:])])
+
+
+def _shape(lines, ext):
+    """What a body does, without its layout: the syntax tree in Python (indentation counts, spacing and comments do
+    not), elsewhere each line without the spaces a formatter adds or removes. Line breaks count; Ruby keeps its spaces."""
+    if ext in (".py", ".pyi"):
+        with contextlib.suppress(SyntaxError, ValueError):
+            return ast.dump(ast.parse(textwrap.dedent("\n".join(lines))))
+    rows = [line.strip() for line in lines if line.strip()]
+    return "\n".join(rows if ext == ".rb" or ext in (".py", ".pyi") else [_squeeze(r, ext) for r in rows])
+
+
 def _sig(lines, s, col):
     first = lines[s][col:]
     p, a = first.find("("), first.find("=>")
@@ -368,7 +395,7 @@ def extract(text, path):
         key, n = qname, 2
         while key in out:
             key, n = f"{qname}#{n}", n + 1
-        body = "\n".join(line.strip() for line in lines[f["s"]:f["e"] + 1] if line.strip())
+        body = _shape(lines[f["s"]:f["e"] + 1], ext)
         out[key] = {"kind": f["kind"], "name": f["name"], "qname": qname, "line": f["s"] + 1, "end": f["e"] + 1,
                     "sig": None if f["kind"] == "class" else _sig(lines, f["s"], f["col"]),
                     "body": hashlib.sha1(body.encode()).hexdigest()[:12]}
@@ -728,7 +755,7 @@ def _told(root, path, uses, asked):
 
 
 def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None, root=None):
-    searched, dyn = dyn is not None, dyn or []  # None: the run-time name search did not run (lookup cap)
+    searched, dyn = dyn is not None, dyn or []  # None: the run-time name search did not run (search budget)
 
     def f(hard, msg):
         return _finding(hard, path, o["qname"], o["line"], kind, msg)
@@ -790,7 +817,7 @@ def _judge(path, o, n, kind, refs, changed_set, gone=(), asked="", dyn=None, roo
                                 f"check each: {_locs(uses)}. No call through a name built at run time found")
             return f(False, f"signature changed {change}; no reference found, direct or through a name built "
                             f"at run time. Check external usages")
-        # not searched (lookup cap): the final sweep asks once, a call through a name built at run time is invisible to git grep
+        # not searched (search budget): the final sweep asks once, a call through a name built at run time is invisible to git grep
         dynamic = "calls through a name built at run time (getattr, a registry, a job or config file) are not searched"
         if uses:
             found = f(False, f"signature changed {change}; references are in files already modified, "
@@ -896,6 +923,11 @@ def _old(root, path, base):
 
 def analyze(root, paths, changed_set, contracts_only=False, asked="", base=None):
     out, lookups, rev = [], 0, base["rev"] if base else "HEAD"
+    deadline = time.monotonic() + LOOKUP_SECONDS
+
+    def left():  # usage searches still allowed: a count cap and a time budget, so a big change never hits the timeout
+        return MAX_LOOKUPS - lookups if time.monotonic() < deadline else 0
+
     for path in paths[:MAX_FILES]:
         if base and path in base["wip"]:
             undone = _reverted(root, path, base)
@@ -932,35 +964,38 @@ def analyze(root, paths, changed_set, contracts_only=False, asked="", base=None)
                 kind = "sig"
             elif o["body"] != n["body"]:
                 kind = "body"
+                if contracts_only and not _named(o["name"], asked) and (
+                        (o.get("async"), o.get("gen")) == (n.get("async"), n.get("gen"))):
+                    continue  # the final sweep keeps nothing from it (not named, same return kind): no search
             else:
                 continue
             name = o["name"]
             if name in GENERIC or len(name) < 3 or name.startswith("__"):
                 refs = "generic name"
-            elif lookups >= MAX_LOOKUPS:
-                refs = "lookup cap reached"
+            elif left() <= 0:
+                refs = BUDGET
             else:
                 lookups += 1
                 refs = _refs(root, name, o["kind"])
             gone = ()
-            if kind == "removed" and refs == ([], []) and lookups < MAX_LOOKUPS:
+            if kind == "removed" and refs == ([], []) and left() > 0:
                 lookups += 1  # no usage left: did it have some before, deleted with it?
                 gone = [u for u in _refs(root, name, o["kind"], rev)[1]
                         if u.rsplit(":", 1)[0] != path and not TEST_RX.search(u.rsplit(":", 1)[0])]
             dyn = None  # a removal with no reference left, or an incompatible signature: look for run-time names too
-            if not isinstance(refs, str) and lookups < MAX_LOOKUPS and (
+            if not isinstance(refs, str) and left() > 0 and (
                     (kind == "removed" and not refs[1]) or (kind == "sig" and not _compatible(o["sig"], n["sig"]))):
                 lookups += 1
                 known = set(refs[0]) | set(refs[1])
                 dyn = [d for d in _dynamic(root, name) if d not in known]
             found = [_judge(path, o, n, kind, refs, changed_set, gone, asked, dyn, root)]
             if n is not None and o["kind"] == "func" and not isinstance(refs, str) and refs[1]:
-                turned, used = _turned(root, path, o, n, refs[1], changed_set, MAX_LOOKUPS - lookups)
+                turned, used = _turned(root, path, o, n, refs[1], changed_set, min(left(), HELPER_LOOKUPS))
                 lookups += used
                 if turned:  # says more than "body changed"; a broken signature is reported as well
                     found = [turned] if kind == "body" else found + [turned]
             out += [f for f in found if f and (f["hard"] or f.get("stop") or not contracts_only)]
-        consts, used = _constants(root, path, old, new, changed_set, asked, MAX_LOOKUPS - lookups)
+        consts, used = _constants(root, path, old, new, changed_set, asked, min(left(), HELPER_LOOKUPS))
         lookups += used
         out += [f for f in consts if f.get("stop") or not contracts_only]
         out += _columns(root, path, old, new)  # always asked about in the final sweep, unless the readers were opened
@@ -981,6 +1016,17 @@ def report(items, final=False, base=None):
     if base and base["head"] and base["rev"] != base["head"]:  # the agent committed: its commits are still checked
         where = f"the session start (commit {base['rev'][:7]})"
     head = f"dont-break-things | baseline: {where}" + (" | final sweep, still unresolved:" if final else ":")
+    over = [i for i in items if BUDGET in i]
+    if len(over) > 1:  # one line for what was not searched: each line costs tokens on every later call
+        files = {}
+        for i in over:
+            f = i.split("] ", 1)[-1].split(" > ", 1)[0]
+            files[f] = files.get(f, 0) + 1
+        more = f", ... (+{len(files) - SHOW} files)" if len(files) > SHOW else ""
+        spots = ", ".join(f"{f} ({n})" for f, n in list(files.items())[:SHOW]) + more
+        items = [i for i in items if BUDGET not in i] + [
+            f"[CHECK] {len(over)} more changed definitions, usages not searched ({BUDGET}): {spots}. "
+            f"Check whatever exposes or calls them"]
     return "\n".join([head, *items, *([GUIDE] if any(i.startswith("[BREAKING]") for i in items) else [])])
 
 

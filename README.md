@@ -166,6 +166,7 @@ It prints a report and exits with code `2` if a contract is broken, `0` otherwis
 - **Baseline.** The baseline is `git HEAD`. With the hooks, it is fixed at the session's first request, along with a fingerprint of each file you had changed without committing. Those files are yours: they are not blamed on the agent, and putting one back to its committed version is a breakage. A commit the agent makes keeps the baseline where it was, so its committed changes are still checked. A pull, a checkout or a commit made outside the session moves the baseline to the new `HEAD`.
 - **Analysis.**
   - Symbols are extracted with per-language patterns that skip strings and comments.
+  - A body counts as changed when what it does changes, not its layout. In Python the syntax trees are compared: a formatter run (black, ruff) or a new comment reports nothing, and a line moved into or out of a loop is a change. Elsewhere, spaces next to a symbol (`f( a,b )`) are ignored outside strings, while line breaks still count. Ruby keeps its spaces, since `foo -1` and `foo - 1` differ there.
   - References are found with `git grep`, over tracked and untracked files. A reference is a call, an import, or the name written as text: a string equal to the name or ending a path (`"send"`, `"pkg.mod:send"`), or a config value (`handler: mod.send`).
   - Names built at run time: when a signature changes incompatibly or a function disappears, it looks for the start or the end of its name as a string or a template (`f"build_{kind}"`, `"build_" + kind`, `PREFIX = "build_"`).
   - Columns: a list of strings bound to a name (`HEADER`, `fieldnames`) that changes other than by appending is checked against the files that share a constant or a data file name with it, read data, and index rows by number.
@@ -174,14 +175,14 @@ It prints a report and exits with code `2` if a contract is broken, `0` otherwis
   - In test files, deleted tests and a lower assertion count are breakages. A test deleted on a request to remove something (remove, delete, drop, retire) is not, when a string or a function it used is gone from the rest of the code too: it went with the feature it checked.
 - **Repeats.** Each finding is reported once per session. If the agent fixes it and breaks it again, it is reported again.
 - **Final sweep.** The Stop hook sends the agent back at most once per state of the code, and it respects `stop_hook_active`. It skips callers the agent already opened (a `Read`, a file named in a shell command such as `cat` or `sed`, or matched by a pattern such a command reads, like `cat src/*.py` or `cat src/{a,b}.py`) or changed: a `grep` that only lists usages does not count.
-- **Speed.** A hook run takes about 0.1 s on a typical edit. Fixed caps (40 files, 20 reference lookups per run) keep it far below its 15 s timeout.
+- **Speed.** A hook run takes about 0.1 s on a typical edit, and up to about 4.5 s after a script changes 30 files of a 3,000-file repository. Usage searches stop after 4 s (and 200 lookups), and the sentinel reads at most 40 files per run, which keeps it far below its 15 s timeout. Definitions left unsearched share one line of the report.
 - **Failure handling.** It fails open: if the sentinel crashes, the agent carries on.
 
 ## Limits
 
 The sentinel is a safety net, not a proof.
 
-- **Static only.** It uses regular expressions and `git grep`: no AST, no types, no execution. A change in what a function *does* is reported as `[CHECK]` with its usages, never proven safe or unsafe.
+- **Static only.** It uses regular expressions and `git grep` (plus Python's syntax trees to compare bodies): no types, no execution. A change in what a function *does* is reported as `[CHECK]` with its usages, never proven safe or unsafe.
 - **Invisible usages.** It sees a name written in config or in a string (dispatch tables, entry points), and the start or end of a name built at run time (`"send_" + kind`). It does not see a name assembled from other pieces, nor external consumers of a public API. The report says so when a symbol disappears.
 - **Columns.** Only a header written as a list of strings is followed, and only to code that indexes rows by number in files sharing a constant or a file name with it.
 - **Constants and return kinds.** Only top-level constants with an `UPPER_CASE` name are followed, and a removed constant is not. A caller that handles a promise with `.then()` is still asked about once.
@@ -200,7 +201,7 @@ The sentinel is a safety net, not a proof.
 
 ## Validation
 
-- **Unit tests.** 120 tests, using the standard library only:
+- **Unit tests.** 125 tests, using the standard library only:
 
   ```bash
   python3 -m unittest discover -s tests -v
